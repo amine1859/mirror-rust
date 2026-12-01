@@ -1,8 +1,8 @@
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use quick_xml::{events::Event, Reader};
 use serde::Serialize;
@@ -19,7 +19,11 @@ use crate::tools::{command, run, tool};
 
 static UNLOCK: Mutex<()> = Mutex::new(());
 const MANUAL_UNLOCK: &str =
-    "Show the empty PIN keypad on your phone, then check again. You can also unlock on your phone.";
+    "Android responded, but Continuum couldn’t recognize an empty PIN keypad. You can unlock on the phone.";
+const LOCK_STATE_UNAVAILABLE: &str =
+    "Android didn’t report the lock state. Check the phone connection or unlock on the phone.";
+const PIN_SCREEN_UNREADABLE: &str =
+    "Android didn’t expose a readable keypad. Show the PIN keypad on the phone and check again.";
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,11 +87,50 @@ impl Phone {
     }
 
     fn shell(&self, args: &[&str]) -> Result<String, String> {
-        let mut command = vec!["-t", &self.transport, "shell"];
-        command.extend_from_slice(args);
-        let (out, _, ok) = run(&self.adb, &command)?;
-        ok.then_some(out)
-            .ok_or_else(|| "The phone didn’t respond to the unlock request.".into())
+        let mut child = command(&self.adb)
+            .args(["-t", &self.transport, "shell"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "Couldn’t connect to Android for the unlock check.")?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or("Couldn’t read the Android response.")?;
+        let (send_output, output) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut result = String::new();
+            let _ = send_output.send(stdout.read_to_string(&mut result).map(|_| result));
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let status = loop {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|_| "Couldn’t check the Android connection.")?
+            {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(
+                    "The Android unlock check timed out. Check the phone connection and try again."
+                        .into(),
+                );
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if !status.success() {
+            return Err("The phone didn’t respond to the unlock request.".into());
+        }
+        output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()
+            .and_then(Result::ok)
+            .map(|value| value.trim().to_owned())
+            .ok_or_else(|| "Couldn’t read the Android response.".into())
     }
 
     fn keyguard(&self) -> Result<Option<bool>, String> {
@@ -101,9 +144,15 @@ impl Phone {
         let dump = self.shell(&["uiautomator", "dump", "/proc/self/fd/1"]);
         match dump {
             Ok(dump) if dump.contains("</hierarchy>") => Ok(android_pin_prompt(&dump)),
-            _ => self
-                .shell(&["-tt", "uiautomator", "dump", "/dev/tty"])
-                .map(|dump| android_pin_prompt(&dump)),
+            _ => {
+                let dump = self
+                    .shell(&["-tt", "uiautomator", "dump", "/dev/tty"])
+                    .map_err(|_| PIN_SCREEN_UNREADABLE)?;
+                if !dump.contains("</hierarchy>") {
+                    return Err(PIN_SCREEN_UNREADABLE.into());
+                }
+                Ok(android_pin_prompt(&dump))
+            }
         }
     }
 
@@ -113,19 +162,22 @@ impl Phone {
         Ok(())
     }
 
-    fn enter_pin(&self, pin: &[u8]) -> Result<(), String> {
+    fn confirm_pin_target(&self) -> Result<bool, String> {
         if self.shell(&["am", "get-current-user"])? != self.user {
             return Err(MANUAL_UNLOCK.into());
         }
-        let confirm = if let Some(confirm) = self.pin_prompt()? {
-            confirm
+        if let Some(confirm) = self.pin_prompt()? {
+            Ok(confirm)
         } else if self.keyguard()? == Some(true) {
             self.prepare_prompt()?;
             std::thread::sleep(Duration::from_millis(300));
-            self.pin_prompt()?.ok_or(MANUAL_UNLOCK)?
+            self.pin_prompt()?.ok_or_else(|| MANUAL_UNLOCK.into())
         } else {
-            return Err(MANUAL_UNLOCK.into());
-        };
+            Err(MANUAL_UNLOCK.into())
+        }
+    }
+
+    fn enter_pin(&self, pin: &[u8], confirm: bool) -> Result<(), String> {
         // Send input to this ADB transport. The PIN stays out of Windows process arguments and logs.
         let mut child = command(&self.adb)
             .args(["-t", self.transport.as_str(), "shell", "-T", "sh"])
@@ -272,7 +324,7 @@ fn save_pin(target: &mut [u16], pin: &mut [u8]) -> Result<(), String> {
         ..Default::default()
     };
     if unsafe { CredWriteW(&item, 0) } == 0 {
-        return Err("Phone unlocked, but Windows couldn’t save the PIN.".into());
+        return Err("Windows couldn’t save the PIN.".into());
     }
     Ok(())
 }
@@ -310,30 +362,31 @@ pub async fn prepare_phone_unlock(
     app: AppHandle,
     window: WebviewWindow,
     serial: String,
+    inspect_only: Option<bool>,
 ) -> Result<UnlockState, String> {
-    with_phone_unlock(app, window, serial, |phone| {
+    with_phone_unlock(app, window, serial, move |phone| {
+        let inspect_only = inspect_only.unwrap_or(false);
         match phone.keyguard()? {
             Some(false) => return Ok(UnlockState::Ready),
             Some(true) => {}
-            None => return Err(MANUAL_UNLOCK.into()),
+            None => return Err(LOCK_STATE_UNAVAILABLE.into()),
         }
-        phone.prepare_prompt()?;
-        let mut prompt = None;
-        for _ in 0..2 {
+        if !inspect_only {
+            phone.prepare_prompt()?;
             std::thread::sleep(Duration::from_millis(300));
             if phone.keyguard()? == Some(false) {
                 return Ok(UnlockState::Ready);
             }
-            prompt = phone.pin_prompt()?;
-            if prompt.is_some() {
-                break;
-            }
         }
-        prompt.ok_or(MANUAL_UNLOCK)?;
+        phone.pin_prompt()?.ok_or(MANUAL_UNLOCK)?;
+        if inspect_only {
+            return Ok(UnlockState::PinRequired);
+        }
         let Some(pin) = read_pin(&phone.credential)? else {
             return Ok(UnlockState::PinRequired);
         };
-        if let Err(error) = phone.enter_pin(&pin) {
+        let confirm = phone.confirm_pin_target()?;
+        if let Err(error) = phone.enter_pin(&pin, confirm) {
             // Disable automatic resubmission after an unsuccessful attempt.
             delete_pin(&phone.credential)?;
             return Err(error);
@@ -356,11 +409,29 @@ pub async fn submit_phone_pin(
         return Err("Enter a 4–16 digit Android PIN.".into());
     }
     with_phone_unlock(app, window, serial, move |mut phone| {
-        phone.enter_pin(&pin)?;
+        let confirm = phone.confirm_pin_target()?;
+        phone.enter_pin(&pin, confirm)?;
         if remember {
             save_pin(&mut phone.credential, &mut pin)?;
         }
         Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn save_phone_pin(
+    app: AppHandle,
+    window: WebviewWindow,
+    serial: String,
+    pin: String,
+) -> Result<(), String> {
+    let mut pin = Zeroizing::new(pin.into_bytes());
+    if !valid_pin(&pin) {
+        return Err("Enter a 4–16 digit Android PIN.".into());
+    }
+    with_phone_unlock(app, window, serial, move |mut phone| {
+        save_pin(&mut phone.credential, &mut pin)
     })
     .await
 }

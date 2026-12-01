@@ -42,6 +42,8 @@ pub fn run() {
             #[cfg(windows)]
             phone_unlock::submit_phone_pin,
             #[cfg(windows)]
+            phone_unlock::save_phone_pin,
+            #[cfg(windows)]
             phone_unlock::forget_phone_pin,
             devices::connect_device,
             devices::pair_device,

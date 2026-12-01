@@ -156,6 +156,7 @@ function requestPhoneUnlock(device, failure = '') {
   const submit = el('submit-phone-pin');
   const fallback = el('unlock-on-phone');
   const retry = el('retry-phone-pin');
+  const retryText = retry.textContent;
   pin.value = '';
   el('remember-phone-pin').checked = false;
   fallback.disabled = false;
@@ -166,6 +167,7 @@ function requestPhoneUnlock(device, failure = '') {
     submit.disabled = false;
     retry.hidden = !message;
     retry.disabled = false;
+    retry.textContent = retryText;
     status.textContent = message;
   };
   showResult(failure);
@@ -194,9 +196,10 @@ function requestPhoneUnlock(device, failure = '') {
     retry.onclick = async () => {
       retry.disabled = true;
       fallback.disabled = true;
+      retry.textContent = 'Checking…';
       status.textContent = 'Checking the phone’s PIN screen…';
       try {
-        const result = await call('prepare_phone_unlock', { serial: device.serial });
+        const result = await call('prepare_phone_unlock', { serial: device.serial, inspectOnly: true });
         if (result === 'ready') {
           dialog.close('continue');
           return;
@@ -397,6 +400,27 @@ function wire() {
       await connectForMirror(device);
       await call('forget_phone_pin', { serial: device.serial });
       status.textContent = 'Saved PIN cleared for this phone.';
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+  el('save-phone-pin-form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const button = el('save-phone-pin');
+    const input = el('saved-phone-pin');
+    const status = el('saved-pin-status');
+    const device = state.selected;
+    if (!device) { status.textContent = 'Find and authorize your phone first.'; return; }
+    const pin = input.value;
+    input.value = '';
+    button.disabled = true;
+    status.textContent = 'Saving…';
+    try {
+      await connectForMirror(device);
+      await call('save_phone_pin', { serial: device.serial, pin });
+      status.textContent = 'PIN saved on this PC. Lock your phone and choose Unlock from PC to test it.';
     } catch (error) {
       status.textContent = error.message;
     } finally {
