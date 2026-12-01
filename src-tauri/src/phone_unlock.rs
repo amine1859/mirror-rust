@@ -43,8 +43,10 @@ struct Phone {
 enum PinScreen {
     Ready,
     Pin { confirm: bool },
+    PendingPin { masked_digits: usize },
     LockScreen { width: u32, height: u32 },
-    KeypadUnverified { digits: u32, field: bool },
+    SystemUi { width: u32, height: u32 },
+    KeypadUnverified { digits: u32, reason: &'static str },
     Other,
 }
 
@@ -52,16 +54,10 @@ impl PinScreen {
     fn target(self) -> Result<bool, String> {
         match self {
             Self::Pin { confirm } => Ok(confirm),
-            Self::KeypadUnverified { digits, field } => {
-                let detail = if field {
-                    "PIN field found"
-                } else {
-                    "PIN field hidden"
-                };
-                Err(format!(
-                    "Android’s PIN keypad couldn’t be verified ({digits}/10 digit keys, {detail}). Clear any entered digits and check again."
-                ))
-            }
+            Self::PendingPin { .. } => Err("Clear the digits already entered on the phone, then check again.".into()),
+            Self::KeypadUnverified { digits, reason } => Err(format!(
+                "Android’s PIN keypad couldn’t be verified ({digits}/10 digit keys, {reason}). Unlock on the phone or show an empty PIN keypad and check again."
+            )),
             Self::LockScreen { .. } => {
                 Err("Swipe up on the phone to show its PIN keypad, then check again.".into())
             }
@@ -186,7 +182,7 @@ impl Phone {
         android_pin_screen(&dump).ok_or_else(|| PIN_SCREEN_UNREADABLE.into())
     }
 
-    fn prepare_prompt(&self) -> Result<(), String> {
+    fn wake_screen(&self) -> Result<(), String> {
         if self.screen_awake() != Some(true) {
             self.shell(&["input", "keyevent", "KEYCODE_WAKEUP"])?;
             std::thread::sleep(Duration::from_millis(500));
@@ -202,25 +198,50 @@ impl Phone {
                 }
             }
         }
-        self.shell(&["wm", "dismiss-keyguard"])?;
         Ok(())
     }
 
     fn open_pin_screen(&self) -> Result<PinScreen, String> {
-        self.prepare_prompt()?;
-        std::thread::sleep(Duration::from_millis(600));
-        let screen = self.pin_screen()?;
-        if let PinScreen::LockScreen { width, height } = screen {
-            if self.keyguard()? == Some(true) && self.screen_awake() == Some(true) {
-                let x = (width / 2).to_string();
-                let bottom = (height - height / 10).to_string();
-                let top = (height / 4).to_string();
-                self.shell(&["input", "swipe", &x, &bottom, &x, &top, "300"])?;
-                std::thread::sleep(Duration::from_millis(500));
-                return self.pin_screen();
+        self.wake_screen()?;
+        let before = self.pin_screen();
+        if let Ok(screen) = before {
+            if let Some(after) = self.swipe_lock_screen(&screen)? {
+                return Ok(after);
+            }
+            if !matches!(
+                screen,
+                PinScreen::Other | PinScreen::SystemUi { .. } | PinScreen::LockScreen { .. }
+            ) {
+                return Ok(screen);
             }
         }
-        Ok(screen)
+        self.shell(&["wm", "dismiss-keyguard"])?;
+        std::thread::sleep(Duration::from_millis(600));
+        let screen = self.pin_screen()?;
+        Ok(self.swipe_lock_screen(&screen)?.unwrap_or(screen))
+    }
+
+    fn swipe_lock_screen(&self, screen: &PinScreen) -> Result<Option<PinScreen>, String> {
+        let (width, height) = match *screen {
+            PinScreen::LockScreen { width, height } => (width, height),
+            PinScreen::SystemUi { width, height }
+                if self
+                    .shell(&["dumpsys", "window", "displays"])
+                    .is_ok_and(|windows| focused_notification_shade(&windows)) =>
+            {
+                (width, height)
+            }
+            _ => return Ok(None),
+        };
+        if self.keyguard()? != Some(true) || self.screen_awake() != Some(true) {
+            return Ok(None);
+        }
+        let x = (width / 2).to_string();
+        let bottom = (height - height / 10).to_string();
+        let top = (height / 4).to_string();
+        self.shell(&["input", "swipe", &x, &bottom, &x, &top, "300"])?;
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(Some(self.pin_screen()?))
     }
 
     fn screen_awake(&self) -> Option<bool> {
@@ -231,7 +252,10 @@ impl Phone {
 
     fn confirm_pin_target(&self) -> Result<bool, String> {
         let mut screen = self.pin_screen()?;
-        if matches!(screen, PinScreen::LockScreen { .. }) {
+        if matches!(
+            screen,
+            PinScreen::LockScreen { .. } | PinScreen::SystemUi { .. }
+        ) {
             screen = self.open_pin_screen()?;
         }
         if self.shell(&["am", "get-current-user"])? != self.user {
@@ -268,6 +292,21 @@ impl Phone {
             .map_err(|_| "Couldn’t complete Android PIN entry.")?;
         if write_result.is_err() || !status.success() {
             return Err("Couldn’t submit the PIN. Unlock on the phone.".into());
+        }
+        if !confirm {
+            // PINs configured to auto-confirm should finish before asking the keypad to submit.
+            std::thread::sleep(Duration::from_millis(550));
+            match self.pin_screen()? {
+                PinScreen::Ready => return Ok(()),
+                PinScreen::PendingPin { masked_digits } if masked_digits == pin.len() => {
+                    if self.shell(&["am", "get-current-user"])? == self.user
+                        && self.keyguard()? == Some(true)
+                    {
+                        self.shell(&["input", "keyevent", "KEYCODE_ENTER"])?;
+                    }
+                }
+                _ => {}
+            }
         }
         for _ in 0..10 {
             if self.keyguard()? == Some(false) {
@@ -318,15 +357,23 @@ fn display_bounds(bounds: &str) -> Option<(u32, u32)> {
     ((240..=16384).contains(&width) && (240..=16384).contains(&height)).then_some((width, height))
 }
 
+fn focused_notification_shade(windows: &str) -> bool {
+    windows.lines().any(|line| {
+        line.trim()
+            .strip_prefix("mCurrentFocus=Window{")
+            .is_some_and(|focus| focus.ends_with(" NotificationShade}"))
+    })
+}
+
 /// Inspect Android's accessibility metadata without returning any screen text.
 fn android_pin_screen(output: &str) -> Option<PinScreen> {
     let start = output.find("<hierarchy")?;
     let end = output.rfind("</hierarchy>")? + "</hierarchy>".len();
     let mut reader = Reader::from_str(output.get(start..end)?);
-    let mut field_seen = false;
-    let mut invalid_field = false;
-    let mut focused_password = false;
-    let mut known_field_class = false;
+    let mut field_count = 0u32;
+    let mut field_enabled = false;
+    let mut pin_field = false;
+    let mut field_text = None;
     let mut keypad = false;
     let mut digits = 0u16;
     let mut confirm = false;
@@ -339,9 +386,8 @@ fn android_pin_screen(output: &str) -> Option<PinScreen> {
             Event::Empty(node) | Event::Start(node) if node.name().as_ref() == "node" => {
                 let mut system_ui = false;
                 let mut enabled = false;
-                let mut focused = false;
                 let mut password = false;
-                let mut empty = false;
+                let mut text = None;
                 let mut resource = None;
                 let mut bounds = None;
                 let mut pin_field_class = false;
@@ -357,9 +403,15 @@ fn android_pin_screen(output: &str) -> Option<PinScreen> {
                             );
                         }
                         "enabled" => enabled = attribute.value.as_ref() == "true",
-                        "focused" => focused = attribute.value.as_ref() == "true",
                         "password" => password = attribute.value.as_ref() == "true",
-                        "text" => empty = attribute.value.is_empty(),
+                        "text" => {
+                            let value = attribute.value.as_ref();
+                            text = Some(if value.chars().all(|c| c == '•') {
+                                Some(value.chars().count())
+                            } else {
+                                None
+                            });
+                        }
                         "bounds" if first_node => bounds = display_bounds(&attribute.value),
                         _ => {}
                     }
@@ -379,10 +431,10 @@ fn android_pin_screen(output: &str) -> Option<PinScreen> {
                 };
                 match id.as_bytes() {
                     b"pinEntry" => {
-                        invalid_field |= field_seen || !enabled || !empty;
-                        field_seen = true;
-                        focused_password = focused && password;
-                        known_field_class = pin_field_class;
+                        field_count += 1;
+                        field_enabled = enabled;
+                        pin_field = password || pin_field_class;
+                        field_text = text;
                     }
                     b"keyguard_pin_view" => keypad = true,
                     b"key_enter" => confirm |= enabled,
@@ -412,22 +464,32 @@ fn android_pin_screen(output: &str) -> Option<PinScreen> {
     if other_auth {
         return Some(PinScreen::Other);
     }
-    // Android exposes PasswordTextView as EditText on some builds, even without keyboard focus.
     let digit_count = digits.count_ones();
-    if field_seen
-        && !invalid_field
-        && (focused_password || (known_field_class && (keypad || digit_count == 10)))
-    {
-        return Some(PinScreen::Pin { confirm });
-    }
-    if field_seen || keypad || digit_count != 0 {
+    if field_count > 0 || keypad || digit_count != 0 {
+        // AOSP's device-PIN field has a distinct resource ID from the SIM PIN and PUK fields.
+        let reason = match (field_count, field_enabled, pin_field, field_text) {
+            (0, _, _, _) => "PIN field hidden",
+            (2.., _, _, _) => "multiple PIN fields",
+            (_, false, _, _) => "PIN field disabled",
+            (_, _, false, _) => "PIN field type unrecognized",
+            (_, _, _, None) => "Android omitted PIN field state",
+            (_, _, _, Some(None)) => "PIN field is not empty",
+            (_, _, _, Some(Some(0))) => return Some(PinScreen::Pin { confirm }),
+            (_, _, _, Some(Some(masked_digits))) => {
+                return Some(PinScreen::PendingPin { masked_digits })
+            }
+        };
         return Some(PinScreen::KeypadUnverified {
             digits: digit_count,
-            field: field_seen,
+            reason,
         });
     }
-    if let Some((width, height)) = root_size.filter(|_| lock_screen) {
-        return Some(PinScreen::LockScreen { width, height });
+    if let Some((width, height)) = root_size {
+        return Some(if lock_screen {
+            PinScreen::LockScreen { width, height }
+        } else {
+            PinScreen::SystemUi { width, height }
+        });
     }
     Some(PinScreen::Other)
 }
@@ -599,8 +661,8 @@ pub async fn forget_phone_pin(
 #[cfg(test)]
 mod tests {
     use super::{
-        android_pin_prompt, android_pin_screen, android_screen_awake, transport_for, valid_pin,
-        PinScreen,
+        android_pin_prompt, android_pin_screen, android_screen_awake, focused_notification_shade,
+        transport_for, valid_pin, PinScreen,
     };
 
     #[test]
@@ -620,7 +682,7 @@ mod tests {
     const PIN_NODE: &str = "<node package=\"com.android.systemui\" resource-id=\"com.android.systemui:id/pinEntry\" enabled=\"true\" focused=\"true\" password=\"true\" text=\"\"/>";
 
     #[test]
-    fn only_accepts_the_focused_empty_system_pin_input() {
+    fn only_accepts_an_empty_system_pin_input_with_a_recognized_type() {
         let dump = |node: &str| format!("<?xml version=\"1.0\"?><hierarchy>{node}</hierarchy>");
         assert_eq!(android_pin_prompt(&dump(PIN_NODE)), Some(false));
         let with_enter = format!("{PIN_NODE}<node package=\"com.android.systemui\" resource-id=\"com.android.systemui:id/key_enter\" enabled=\"true\"/>");
@@ -645,6 +707,10 @@ mod tests {
             android_pin_prompt(&dump(
                 &PIN_NODE.replace("focused=\"true\"", "focused=\"false\"")
             )),
+            Some(false)
+        );
+        assert_eq!(
+            android_pin_prompt(&dump(&format!("{PIN_NODE}{PIN_NODE}"))),
             None
         );
     }
@@ -659,7 +725,7 @@ mod tests {
         );
         assert_eq!(
             android_pin_prompt(&format!("<hierarchy>{field}</hierarchy>")),
-            None
+            Some(false)
         );
         assert_eq!(
             android_pin_prompt(&format!(
@@ -699,13 +765,51 @@ mod tests {
             android_pin_screen(&dump("")),
             Some(PinScreen::KeypadUnverified {
                 digits: 10,
-                field: false
+                reason: "PIN field hidden",
             })
         );
         let sim = r#"<node package="com.android.systemui" resource-id="com.android.systemui:id/simPinEntry"/>"#;
         assert_eq!(
             android_pin_screen(&dump(&format!("{field}{sim}"))),
             Some(PinScreen::Other)
+        );
+    }
+
+    #[test]
+    fn recognizes_a_pixel_pin_field_when_android_omits_keypad_buttons() {
+        let field = r#"<node package="com.android.systemui" resource-id="com.android.systemui:id/pinEntry" class="android.widget.EditText" enabled="true" focused="false" password="false" text=""/>"#;
+        let screen = |node: &str| android_pin_screen(&format!("<hierarchy>{node}</hierarchy>"));
+        assert_eq!(screen(field), Some(PinScreen::Pin { confirm: false }));
+        assert_eq!(
+            screen(&field.replace("text=\"\"", "text=\"••••\"")),
+            Some(PinScreen::PendingPin { masked_digits: 4 })
+        );
+        assert_eq!(
+            screen(&field.replace("text=\"\"", "")),
+            Some(PinScreen::KeypadUnverified {
+                digits: 0,
+                reason: "Android omitted PIN field state"
+            })
+        );
+    }
+
+    #[test]
+    fn detects_notification_shade_only_when_it_has_window_focus() {
+        let focused = "mCurrentFocus=Window{abcd u0 NotificationShade}";
+        assert!(focused_notification_shade(focused));
+        assert!(!focused_notification_shade(
+            "mCurrentFocus=Window{abcd u0 app/.NotificationShade}"
+        ));
+        assert!(!focused_notification_shade(
+            "Window #1 Window{abcd u0 NotificationShade}"
+        ));
+        let sparse = r#"<hierarchy><node package="com.android.systemui" bounds="[0,0][1080,2400]"/></hierarchy>"#;
+        assert_eq!(
+            android_pin_screen(sparse),
+            Some(PinScreen::SystemUi {
+                width: 1080,
+                height: 2400
+            })
         );
     }
 
