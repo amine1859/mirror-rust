@@ -234,7 +234,7 @@ async function unlockForMirror(device, explicit = false) {
     }
   }
   if (locked === false) return true;
-  message('Checking the phone’s PIN screen…');
+  message('Opening the phone’s PIN keypad…');
   try {
     const result = await call('prepare_phone_unlock', { serial: device.serial });
     return result === 'ready' || await requestPhoneUnlock(device);

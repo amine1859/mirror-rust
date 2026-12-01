@@ -23,25 +23,30 @@ pub fn model_from_info(info: &str) -> String {
 }
 
 fn keyguard_showing(policy: &str) -> Option<bool> {
-    let mut delegate_indent = None;
-    let mut legacy = None;
-    for line in policy.lines().filter(|line| !line.trim().is_empty()) {
-        let field = line.trim();
-        let indent = line.len() - line.trim_start().len();
-        if field == "KeyguardServiceDelegate" || field == "KeyguardServiceDelegate:" {
-            delegate_indent = Some(indent);
-        } else if let Some(parent) = delegate_indent {
-            if indent <= parent {
-                delegate_indent = None;
-            } else if let Some(value) = field.strip_prefix("showing=") {
-                return value.parse().ok();
-            }
-        }
-        if let Some(value) = field.strip_prefix("mShowingLockscreen=") {
-            legacy = value.parse().ok();
-        }
+    if let Some(value) =
+        keyguard_delegate_fields(policy).find_map(|field| field.strip_prefix("showing="))
+    {
+        return value.parse().ok();
     }
-    legacy
+    policy
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix("mShowingLockscreen="))?
+        .parse()
+        .ok()
+}
+
+pub(crate) fn keyguard_delegate_fields(policy: &str) -> impl Iterator<Item = &str> {
+    let mut lines = policy.lines().filter(|line| !line.trim().is_empty());
+    let delegate =
+        lines.find(|line| line.trim().trim_end_matches(':') == "KeyguardServiceDelegate");
+    lines
+        .take_while(move |line| {
+            delegate.is_some_and(|start| {
+                line.len() - line.trim_start().len() > start.len() - start.trim_start().len()
+            })
+        })
+        .map(str::trim)
 }
 
 fn current_user_locked(trust: &str) -> Option<bool> {

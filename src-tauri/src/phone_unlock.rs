@@ -14,7 +14,7 @@ use windows_sys::Win32::Security::Credentials::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::devices::android_lock_state;
+use crate::devices::{android_lock_state, keyguard_delegate_fields};
 use crate::tools::{command, run, tool};
 
 static UNLOCK: Mutex<()> = Mutex::new(());
@@ -182,8 +182,9 @@ impl Phone {
         android_pin_screen(&dump).ok_or_else(|| PIN_SCREEN_UNREADABLE.into())
     }
 
-    fn wake_screen(&self) -> Result<(), String> {
-        if self.screen_awake() != Some(true) {
+    fn wake_screen(&self) -> Result<bool, String> {
+        let was_awake = self.screen_awake();
+        if was_awake != Some(true) {
             self.shell(&["input", "keyevent", "KEYCODE_WAKEUP"])?;
             std::thread::sleep(Duration::from_millis(500));
             if self.screen_awake() == Some(false) {
@@ -198,11 +199,13 @@ impl Phone {
                 }
             }
         }
-        Ok(())
+        Ok(was_awake == Some(false))
     }
 
     fn open_pin_screen(&self) -> Result<PinScreen, String> {
-        self.wake_screen()?;
+        if self.wake_screen()? {
+            self.swipe_after_wake()?;
+        }
         let before = self.pin_screen();
         if let Ok(screen) = before {
             if let Some(after) = self.swipe_lock_screen(&screen)? {
@@ -221,6 +224,32 @@ impl Phone {
         Ok(self.swipe_lock_screen(&screen)?.unwrap_or(screen))
     }
 
+    fn swipe_after_wake(&self) -> Result<(), String> {
+        // Inspect window policy before waiting for an idle accessibility tree. The Pixel
+        // lock screen can keep updating while wake and biometric animations complete.
+        for attempt in 0..4 {
+            let Ok(policy) = self.shell(&["dumpsys", "window", "policy"]) else {
+                return Ok(());
+            };
+            if keyguard_ready_for_swipe(&policy) {
+                let size = self
+                    .shell(&["dumpsys", "window", "displays"])
+                    .ok()
+                    .and_then(|windows| default_display_size(&windows));
+                if let Some((width, height)) = size {
+                    if self.keyguard()? == Some(true) {
+                        return self.swipe_up(width, height);
+                    }
+                }
+                return Ok(());
+            }
+            if attempt < 3 {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+        Ok(())
+    }
+
     fn swipe_lock_screen(&self, screen: &PinScreen) -> Result<Option<PinScreen>, String> {
         let (width, height) = match *screen {
             PinScreen::LockScreen { width, height } => (width, height),
@@ -236,12 +265,28 @@ impl Phone {
         if self.keyguard()? != Some(true) || self.screen_awake() != Some(true) {
             return Ok(None);
         }
-        let x = (width / 2).to_string();
-        let bottom = (height - height / 10).to_string();
-        let top = (height / 4).to_string();
-        self.shell(&["input", "swipe", &x, &bottom, &x, &top, "300"])?;
-        std::thread::sleep(Duration::from_millis(500));
+        self.swipe_up(width, height)?;
         Ok(Some(self.pin_screen()?))
+    }
+
+    fn swipe_up(&self, width: u32, height: u32) -> Result<(), String> {
+        let x = (width / 2).to_string();
+        let bottom = (height * 94 / 100).to_string();
+        let top = (height / 4).to_string();
+        self.shell(&[
+            "input",
+            "touchscreen",
+            "-d",
+            "0",
+            "swipe",
+            &x,
+            &bottom,
+            &x,
+            &top,
+            "300",
+        ])?;
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
     }
 
     fn screen_awake(&self) -> Option<bool> {
@@ -355,6 +400,42 @@ fn display_bounds(bounds: &str) -> Option<(u32, u32)> {
     let (width, height) = size.strip_suffix(']')?.split_once(',')?;
     let (width, height) = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
     ((240..=16384).contains(&width) && (240..=16384).contains(&height)).then_some((width, height))
+}
+
+fn default_display_size(windows: &str) -> Option<(u32, u32)> {
+    // Window Manager reports the actual dimensions after rotation and size overrides.
+    let mut displays = windows.lines().map(str::trim);
+    displays.find(|line| {
+        matches!(
+            *line,
+            "Display: mDisplayId=0" | "Display: mDisplayId=0 (organized)"
+        )
+    })?;
+    let size = displays
+        .take_while(|line| !line.starts_with("Display: mDisplayId="))
+        .flat_map(str::split_whitespace)
+        .find_map(|field| field.strip_prefix("cur="))?;
+    let (width, height) = size.split_once('x')?;
+    let (width, height) = (width.parse::<u32>().ok()?, height.parse::<u32>().ok()?);
+    ((240..=16384).contains(&width) && (240..=16384).contains(&height)).then_some((width, height))
+}
+
+fn keyguard_ready_for_swipe(policy: &str) -> bool {
+    let mut showing = false;
+    let mut unobstructed = false;
+    let mut secure = false;
+    let mut screen_on = false;
+    for field in keyguard_delegate_fields(policy) {
+        match field {
+            "showing=true" => showing = true,
+            "occluded=false" => unobstructed = true,
+            "secure=true" => secure = true,
+            "screenState=SCREEN_STATE_ON" => screen_on = true,
+            "dreaming=true" => return false,
+            _ => {}
+        }
+    }
+    showing && unobstructed && secure && screen_on
 }
 
 fn focused_notification_shade(windows: &str) -> bool {
@@ -661,8 +742,8 @@ pub async fn forget_phone_pin(
 #[cfg(test)]
 mod tests {
     use super::{
-        android_pin_prompt, android_pin_screen, android_screen_awake, focused_notification_shade,
-        transport_for, valid_pin, PinScreen,
+        android_pin_prompt, android_pin_screen, android_screen_awake, default_display_size,
+        focused_notification_shade, keyguard_ready_for_swipe, transport_for, valid_pin, PinScreen,
     };
 
     #[test]
@@ -677,6 +758,41 @@ mod tests {
         );
         assert_eq!(android_screen_awake("mWakefulness=Dozing"), Some(false));
         assert_eq!(android_screen_awake("Permission Denial"), None);
+    }
+
+    #[test]
+    fn waits_for_the_visible_secure_lock_screen_to_finish_waking() {
+        let policy = "  KeyguardServiceDelegate\n   showing=true\n   occluded=false\n   secure=true\n   dreaming=false\n   screenState=SCREEN_STATE_ON\n  Other policy:\n   showing=false";
+        assert!(keyguard_ready_for_swipe(policy));
+        for (field, changed) in [
+            ("showing=true", "showing=false"),
+            ("occluded=false", "occluded=true"),
+            ("secure=true", "secure=false"),
+            ("dreaming=false", "dreaming=true"),
+            ("SCREEN_STATE_ON", "SCREEN_STATE_TURNING_ON"),
+        ] {
+            assert!(
+                !keyguard_ready_for_swipe(&policy.replace(field, changed)),
+                "{changed}"
+            );
+        }
+        assert!(!keyguard_ready_for_swipe(
+            &policy.replace("   screenState", "  screenState")
+        ));
+    }
+
+    #[test]
+    fn uses_current_logical_size_of_the_physical_display_for_the_swipe() {
+        let displays = "  Display: mDisplayId=5\n  init=1920x1080 cur=1920x1080\n  Display: mDisplayId=0 (organized)\n  init=1080x2400 base=864x1920 cur=1920x864 app=1920x820";
+        assert_eq!(default_display_size(displays), Some((1920, 864)));
+        assert_eq!(
+            default_display_size(&displays.replace("mDisplayId=0", "mDisplayId=2")),
+            None
+        );
+        assert_eq!(
+            default_display_size("Display: mDisplayId=0\nDisplay: mDisplayId=1\n  cur=1080x2400"),
+            None
+        );
     }
 
     const PIN_NODE: &str = "<node package=\"com.android.systemui\" resource-id=\"com.android.systemui:id/pinEntry\" enabled=\"true\" focused=\"true\" password=\"true\" text=\"\"/>";
