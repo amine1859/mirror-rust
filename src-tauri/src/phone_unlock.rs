@@ -42,11 +42,28 @@ struct Phone {
 #[derive(Debug, PartialEq, Eq)]
 enum PinScreen {
     Ready,
-    Pin { confirm: bool },
-    PendingPin { masked_digits: usize },
-    LockScreen { width: u32, height: u32 },
-    SystemUi { width: u32, height: u32 },
-    KeypadUnverified { digits: u32, reason: &'static str },
+    Pin {
+        confirm: bool,
+    },
+    PendingPin {
+        masked_digits: usize,
+    },
+    LockScreen {
+        width: u32,
+        height: u32,
+    },
+    SystemUi {
+        width: u32,
+        height: u32,
+    },
+    KeypadDidNotOpen {
+        keyboard_requested: bool,
+        swipe_requested: bool,
+    },
+    KeypadUnverified {
+        digits: u32,
+        reason: &'static str,
+    },
     Other,
 }
 
@@ -60,6 +77,11 @@ impl PinScreen {
             )),
             Self::LockScreen { .. } => {
                 Err("Swipe up on the phone to show its PIN keypad, then check again.".into())
+            }
+            Self::KeypadDidNotOpen { keyboard_requested, swipe_requested } => {
+                let keyboard = if keyboard_requested { "sent" } else { "skipped" };
+                let swipe = if swipe_requested { "sent" } else { "skipped" };
+                Err(format!("The PIN screen didn’t open (keyboard: {keyboard}, swipe: {swipe}). Swipe up on the phone, then check again."))
             }
             _ => Err(MANUAL_UNLOCK.into()),
         }
@@ -114,6 +136,10 @@ impl Phone {
     }
 
     fn shell(&self, args: &[&str]) -> Result<String, String> {
+        self.shell_with_timeout(args, Duration::from_secs(8))
+    }
+
+    fn shell_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
         let mut child = command(&self.adb)
             .args(["-t", &self.transport, "shell"])
             .args(args)
@@ -131,7 +157,7 @@ impl Phone {
             let mut result = String::new();
             let _ = send_output.send(stdout.read_to_string(&mut result).map(|_| result));
         });
-        let deadline = Instant::now() + Duration::from_secs(8);
+        let deadline = Instant::now() + timeout;
         let status = loop {
             if let Some(status) = child
                 .try_wait()
@@ -170,14 +196,15 @@ impl Phone {
             Some(true) => {}
             None => return Err(LOCK_STATE_UNAVAILABLE.into()),
         }
-        let dump = self.shell(&["uiautomator", "dump", "/proc/self/fd/1"]);
+        let timeout = Duration::from_secs(3);
+        let dump = self.shell_with_timeout(&["uiautomator", "dump", "/proc/self/fd/1"], timeout);
         if let Ok(dump) = dump {
             if let Some(screen) = android_pin_screen(&dump) {
                 return Ok(screen);
             }
         }
         let dump = self
-            .shell(&["-tt", "uiautomator", "dump", "/dev/tty"])
+            .shell_with_timeout(&["-tt", "uiautomator", "dump", "/dev/tty"], timeout)
             .map_err(|_| PIN_SCREEN_UNREADABLE)?;
         android_pin_screen(&dump).ok_or_else(|| PIN_SCREEN_UNREADABLE.into())
     }
@@ -199,58 +226,97 @@ impl Phone {
                 }
             }
         }
-        Ok(was_awake == Some(false))
+        Ok(was_awake != Some(true))
     }
 
     fn open_pin_screen(&self) -> Result<PinScreen, String> {
-        if self.wake_screen()? {
-            self.swipe_after_wake()?;
-        }
-        let before = self.pin_screen();
-        if let Ok(screen) = before {
-            if let Some(after) = self.swipe_lock_screen(&screen)? {
-                return Ok(after);
+        let woke_screen = self.wake_screen()?;
+        let mut keyboard_requested = woke_screen && self.request_keypad_after_wake()?;
+        let mut swipe_requested = false;
+        if let Ok(mut screen) = self.pin_screen() {
+            if !keyboard_requested && self.lock_screen_size(&screen)?.is_some() {
+                keyboard_requested = self.request_keypad().is_ok();
+                if keyboard_requested {
+                    screen = self.pin_screen()?;
+                }
             }
-            if !matches!(
-                screen,
-                PinScreen::Other | PinScreen::SystemUi { .. } | PinScreen::LockScreen { .. }
-            ) {
+            if let Some(after) = self.swipe_lock_screen(&screen)? {
+                swipe_requested = true;
+                screen = after;
+            }
+            if !needs_keypad_navigation(&screen) {
                 return Ok(screen);
+            }
+        }
+        if self.screen_awake() == Some(false) && self.keyguard()? == Some(true) {
+            self.wake_screen()?;
+            keyboard_requested |= self.request_keypad_after_wake()?;
+            if let Ok(screen) = self.pin_screen() {
+                if !needs_keypad_navigation(&screen) {
+                    return Ok(screen);
+                }
             }
         }
         self.shell(&["wm", "dismiss-keyguard"])?;
         std::thread::sleep(Duration::from_millis(600));
-        let screen = self.pin_screen()?;
-        Ok(self.swipe_lock_screen(&screen)?.unwrap_or(screen))
+        let mut screen = match self.pin_screen() {
+            Err(error) if error == PIN_SCREEN_UNREADABLE => {
+                return Ok(PinScreen::KeypadDidNotOpen {
+                    keyboard_requested,
+                    swipe_requested,
+                });
+            }
+            result => result?,
+        };
+        if !swipe_requested {
+            if let Some(after) = self.swipe_lock_screen(&screen)? {
+                swipe_requested = true;
+                screen = after;
+            }
+        }
+        if needs_keypad_navigation(&screen) {
+            return Ok(PinScreen::KeypadDidNotOpen {
+                keyboard_requested,
+                swipe_requested,
+            });
+        }
+        Ok(screen)
     }
 
-    fn swipe_after_wake(&self) -> Result<(), String> {
-        // Inspect window policy before waiting for an idle accessibility tree. The Pixel
-        // lock screen can keep updating while wake and biometric animations complete.
+    fn request_keypad_after_wake(&self) -> Result<bool, String> {
+        // System UI can receive a keyboard request before its accessibility tree settles.
         for attempt in 0..4 {
             let Ok(policy) = self.shell(&["dumpsys", "window", "policy"]) else {
-                return Ok(());
+                break;
             };
-            if keyguard_ready_for_swipe(&policy) {
-                let size = self
-                    .shell(&["dumpsys", "window", "displays"])
-                    .ok()
-                    .and_then(|windows| default_display_size(&windows));
-                if let Some((width, height)) = size {
-                    if self.keyguard()? == Some(true) {
-                        return self.swipe_up(width, height);
-                    }
+            if keyguard_ready_for_input(&policy) {
+                if self.keyguard()? == Some(true) {
+                    return Ok(self.request_keypad().is_ok());
                 }
-                return Ok(());
+                return Ok(false);
             }
             if attempt < 3 {
                 std::thread::sleep(Duration::from_millis(250));
             }
         }
+        let focus = self.shell(&["dumpsys", "window", "displays"]);
+        if focus.is_ok_and(|windows| focused_notification_shade(&windows))
+            && self.screen_awake() == Some(true)
+            && self.keyguard()? == Some(true)
+        {
+            return Ok(self.request_keypad().is_ok());
+        }
+        Ok(false)
+    }
+
+    fn request_keypad(&self) -> Result<(), String> {
+        // Android's lock screen treats Space as a confirmation key to reveal its keypad.
+        self.shell(&["input", "keyboard", "-d", "0", "keyevent", "KEYCODE_SPACE"])?;
+        std::thread::sleep(Duration::from_millis(500));
         Ok(())
     }
 
-    fn swipe_lock_screen(&self, screen: &PinScreen) -> Result<Option<PinScreen>, String> {
+    fn lock_screen_size(&self, screen: &PinScreen) -> Result<Option<(u32, u32)>, String> {
         let (width, height) = match *screen {
             PinScreen::LockScreen { width, height } => (width, height),
             PinScreen::SystemUi { width, height }
@@ -265,11 +331,18 @@ impl Phone {
         if self.keyguard()? != Some(true) || self.screen_awake() != Some(true) {
             return Ok(None);
         }
-        self.swipe_up(width, height)?;
-        Ok(Some(self.pin_screen()?))
+        let size = self
+            .shell(&["dumpsys", "window", "displays"])
+            .ok()
+            .and_then(|windows| default_display_size(&windows))
+            .unwrap_or((width, height));
+        Ok(Some(size))
     }
 
-    fn swipe_up(&self, width: u32, height: u32) -> Result<(), String> {
+    fn swipe_lock_screen(&self, screen: &PinScreen) -> Result<Option<PinScreen>, String> {
+        let Some((width, height)) = self.lock_screen_size(screen)? else {
+            return Ok(None);
+        };
         let x = (width / 2).to_string();
         let bottom = (height * 94 / 100).to_string();
         let top = (height / 4).to_string();
@@ -286,7 +359,7 @@ impl Phone {
             "300",
         ])?;
         std::thread::sleep(Duration::from_millis(500));
-        Ok(())
+        Ok(Some(self.pin_screen()?))
     }
 
     fn screen_awake(&self) -> Option<bool> {
@@ -420,7 +493,14 @@ fn default_display_size(windows: &str) -> Option<(u32, u32)> {
     ((240..=16384).contains(&width) && (240..=16384).contains(&height)).then_some((width, height))
 }
 
-fn keyguard_ready_for_swipe(policy: &str) -> bool {
+fn needs_keypad_navigation(screen: &PinScreen) -> bool {
+    matches!(
+        screen,
+        PinScreen::Other | PinScreen::SystemUi { .. } | PinScreen::LockScreen { .. }
+    )
+}
+
+fn keyguard_ready_for_input(policy: &str) -> bool {
     let mut showing = false;
     let mut unobstructed = false;
     let mut secure = false;
@@ -743,7 +823,8 @@ pub async fn forget_phone_pin(
 mod tests {
     use super::{
         android_pin_prompt, android_pin_screen, android_screen_awake, default_display_size,
-        focused_notification_shade, keyguard_ready_for_swipe, transport_for, valid_pin, PinScreen,
+        focused_notification_shade, keyguard_ready_for_input, needs_keypad_navigation,
+        transport_for, valid_pin, PinScreen,
     };
 
     #[test]
@@ -763,7 +844,7 @@ mod tests {
     #[test]
     fn waits_for_the_visible_secure_lock_screen_to_finish_waking() {
         let policy = "  KeyguardServiceDelegate\n   showing=true\n   occluded=false\n   secure=true\n   dreaming=false\n   screenState=SCREEN_STATE_ON\n  Other policy:\n   showing=false";
-        assert!(keyguard_ready_for_swipe(policy));
+        assert!(keyguard_ready_for_input(policy));
         for (field, changed) in [
             ("showing=true", "showing=false"),
             ("occluded=false", "occluded=true"),
@@ -772,13 +853,30 @@ mod tests {
             ("SCREEN_STATE_ON", "SCREEN_STATE_TURNING_ON"),
         ] {
             assert!(
-                !keyguard_ready_for_swipe(&policy.replace(field, changed)),
+                !keyguard_ready_for_input(&policy.replace(field, changed)),
                 "{changed}"
             );
         }
-        assert!(!keyguard_ready_for_swipe(
+        assert!(!keyguard_ready_for_input(
             &policy.replace("   screenState", "  screenState")
         ));
+    }
+
+    #[test]
+    fn stops_keypad_navigation_once_android_exposes_the_pin_field() {
+        assert!(needs_keypad_navigation(&PinScreen::LockScreen {
+            width: 1080,
+            height: 2400
+        }));
+        assert!(!needs_keypad_navigation(&PinScreen::Pin { confirm: true }));
+        assert!(!needs_keypad_navigation(&PinScreen::PendingPin {
+            masked_digits: 4
+        }));
+        assert!(!needs_keypad_navigation(&PinScreen::KeypadUnverified {
+            digits: 0,
+            reason: "PIN field disabled"
+        }));
+        assert!(!needs_keypad_navigation(&PinScreen::Ready));
     }
 
     #[test]
