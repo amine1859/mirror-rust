@@ -6,7 +6,11 @@ const state = { devices: [], selected: null, active: false, starting: false, rec
 const defaults = { ip: '', connect_port: '5555', pair_port: '5555', quality: 'Medium', theme: 'dark', accent: 'pink', auto_connect: false, last_device: '', resume_mirroring: true };
 function show(name) { document.querySelectorAll('.screen').forEach((view) => { view.hidden = view.id !== name; }); document.querySelector('.app').scrollTop = 0; }
 function message(text, error = false) { el('message').textContent = text; el('message').classList.toggle('error', error); }
-function log(text) { const line = `[${new Date().toLocaleTimeString()}] ${text}\n`; el('activity').textContent += line; }
+function log(text) {
+  const activity = el('activity');
+  const line = `[${new Date().toLocaleTimeString()}] ${text}\n`;
+  activity.textContent = (activity.textContent + line).slice(-24000);
+}
 async function call(command, args = {}) { try { return await invoke(command, args); } catch (error) { throw new Error(typeof error === 'string' ? error : (error?.message || String(error))); } }
 async function save() { if (state.settings) { try { await call('save_settings', { settings: state.settings }); } catch (error) { log(`Could not save settings: ${error.message}`); } } }
 function render() {
@@ -87,7 +91,7 @@ function renderWatchApps() {
     arrow.textContent = '›';
     arrow.setAttribute('aria-hidden', 'true');
     button.append(label, arrow);
-    button.addEventListener('click', () => { show('home'); void start(true, state.selected, id); });
+    button.addEventListener('click', () => startWatch(id));
     return button;
   }));
   el('watch-status').textContent = matches.length ? '' : search ? 'No apps match your search.' : 'No launchable apps found.';
@@ -136,7 +140,13 @@ async function loadWatchApps() {
   }
 }
 
-async function start(watch = false, device = state.selected, packageName = null) {
+function startWatch(packageName = null) {
+  const phoneScreenOff = el('watch-screen-off').checked;
+  show('home');
+  void start(true, state.selected, packageName, phoneScreenOff);
+}
+
+async function start(watch = false, device = state.selected, packageName = null, phoneScreenOff = false) {
   if (!device || state.active || state.starting) return;
   cancelReconnect();
   state.starting = true;
@@ -147,7 +157,7 @@ async function start(watch = false, device = state.selected, packageName = null)
     state.settings.last_device = device.serial;
     await save();
     await call(watch ? 'start_watch' : 'start_mirror', watch
-      ? { serial: device.serial, actualSize: false, package: packageName }
+      ? { serial: device.serial, actualSize: false, package: packageName, phoneScreenOff }
       : { serial: device.serial, preset: state.settings.quality });
   } catch (error) {
     message(error.message, true);
@@ -158,7 +168,7 @@ async function start(watch = false, device = state.selected, packageName = null)
   }
 }
 
-async function reconnect(serial, watch = false, packageName = null) {
+async function reconnect(serial, watch = false, packageName = null, phoneScreenOff = false) {
   const generation = ++reconnectGeneration;
   state.reconnecting = true;
   render();
@@ -173,7 +183,7 @@ async function reconnect(serial, watch = false, packageName = null) {
     if (phone?.state === 'device') {
       await selectDevice(phone, false);
       if (generation !== reconnectGeneration || state.active) return;
-      await start(watch, phone, packageName);
+      await start(watch, phone, packageName, phoneScreenOff);
       return;
     }
     if (phone?.state === 'unauthorized') {
@@ -246,7 +256,7 @@ function wire() {
   document.querySelectorAll('[data-back]').forEach((button) => button.addEventListener('click', () => show('home')));
   el('refresh').addEventListener('click', () => discover()); el('usb-refresh').addEventListener('click', async () => { await discover(); show('home'); }); el('list-refresh').addEventListener('click', () => discover());
   el('start').addEventListener('click', () => start(false)); el('watch').addEventListener('click', openWatch); el('stop').addEventListener('click', stop);
-  el('watch-phone').addEventListener('click', () => { show('home'); void start(true); });
+  el('watch-phone').addEventListener('click', () => startWatch());
   el('watch-open-apps').addEventListener('click', loadWatchApps);
   el('watch-retry').addEventListener('click', loadWatchApps);
   el('watch-search').addEventListener('input', renderWatchApps);
@@ -264,6 +274,7 @@ function wire() {
 async function init() {
   wire();
   await window.__TAURI__.event.listen('mirror-started', () => { state.active = true; render(); message('Connecting…'); });
+  await window.__TAURI__.event.listen('mirror-fps', ({ payload }) => log(`Playback · ${payload}`));
   await window.__TAURI__.event.listen('mirror-ready', async () => { state.active = true; render(); message('Mirroring your phone.'); log('Video stream ready'); try { state.minimizedForMirror = true; await currentWindow.minimize(); } catch (error) { state.minimizedForMirror = false; log(error.message || String(error)); } });
   await window.__TAURI__.event.listen('mirror-ended', async ({ payload }) => {
     state.active = false;
@@ -279,7 +290,7 @@ async function init() {
       try { await currentWindow.unminimize(); } catch (error) { log(error.message || String(error)); }
     }
     if (payload.disconnected && state.settings.resume_mirroring && !state.active) {
-      void reconnect(payload.serial, payload.watch, payload.package);
+      void reconnect(payload.serial, payload.watch, payload.package, payload.phone_screen_off);
     }
   });
   try { state.settings = { ...defaults, ...(await call('get_settings')) }; } catch { state.settings = { ...defaults }; }

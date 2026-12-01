@@ -16,7 +16,15 @@ async function setExpanded(next) {
   } catch (error) { status.textContent = String(error); }
 }
 toggle.addEventListener('click', () => setExpanded(!expanded));
-document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && expanded) { setExpanded(false); toggle.focus(); } });
+document.addEventListener('keydown', (event) => {
+  if (event.altKey && !event.ctrlKey && !event.metaKey && event.key.toLowerCase() === 'q') {
+    event.preventDefault();
+    if (!event.repeat) document.querySelector('[data-action="stop"]').click();
+  } else if (event.key === 'Escape' && expanded) {
+    setExpanded(false);
+    toggle.focus();
+  }
+});
 document.querySelectorAll('[data-action]').forEach((button) => button.addEventListener('click', async () => {
   button.disabled = true;
   try {

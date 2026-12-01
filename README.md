@@ -10,6 +10,8 @@ This is the Rust rewrite. The original Python implementation lives in [Rfannn/mi
 - Guides USB debugging and wireless pairing.
 - Mirrors the phone in a separate scrcpy window; Watch on Monitor starts fullscreen.
 - Watch on Monitor can open a selected Android app on a separate 1920×1080 virtual display. Choose **Mirror Phone** to show the connected phone's current screen instead.
+- Watch on Monitor adds 200 ms audio and video buffers to absorb brief delays during playback.
+- Watch on Monitor keeps the stream active during phone inactivity. **Turn off phone screen while watching** blanks the phone panel while the session stays active.
 - Offers a glass control strip for navigation, volume, screenshots, quality and proportional scaling.
 - Checks the GitHub beta channel for signed updates on launch and hourly, then installs them when the mirror is idle.
 
@@ -101,7 +103,11 @@ Settings live in the app config directory, not the install folder:
 
 ## Keyboard
 
-Press `F11` in the mirror window to switch fullscreen. The glass controls dock outside the mirror when there's room. In fullscreen or when the window fills the available space, move the pointer to the top center to reveal them. The strip offers Fit phone, Zoom 16:9, Fill display and Actual pixels without stretching. Zoom uses a centered crop in the phone’s natural orientation and is intended for landscape playback; Fill display can crop the video edges. Changes restart the mirror.
+For playback hitches, press `Left Alt` + `I` in the mirror window to capture displayed FPS and frames skipped by the viewer. After the session, open **Settings → Connection details** to see the samples. Press the same shortcut again to stop sampling.
+
+While a mirror is running, press `Left Alt` + `O` to turn off the phone screen, or `Left Alt` + `Shift` + `O` to turn it back on.
+
+Press `F11` in the mirror window to switch fullscreen, or press `Left Alt` + `Q` to end the session. The glass controls dock outside the mirror when there's room. In fullscreen or when the window fills the available space, move the pointer to the top center to reveal them. The strip offers Fit phone, Zoom 16:9, Fill display and Actual pixels without stretching. Zoom uses a centered crop in the phone’s natural orientation and is intended for landscape playback; Fill display can crop the video edges. Changes restart the mirror.
 
 The phone view is currently a separate scrcpy window. Behavior while the phone is locked differs from Apple’s iPhone Mirroring and depends on Android and the device.
 

@@ -32,6 +32,7 @@ pub struct MirrorOptions {
     fit_mode: String,
     watch: bool,
     virtual_app: Option<String>,
+    phone_screen_off: bool,
 }
 impl Default for MirrorOptions {
     fn default() -> Self {
@@ -41,6 +42,7 @@ impl Default for MirrorOptions {
             fit_mode: "fit".into(),
             watch: false,
             virtual_app: None,
+            phone_screen_off: false,
         }
     }
 }
@@ -224,22 +226,33 @@ fn stream_flags(preset: &str, virtual_display: bool) -> Vec<String> {
     args
 }
 
-/// Fullscreen playback with automatic phone orientation and normal audio forwarding.
+/// Fullscreen playback with automatic phone orientation and buffering for jitter.
 pub fn watch_flags(actual_size: bool) -> Vec<String> {
-    watch_session_flags("High", actual_size, None)
+    watch_session_flags("High", actual_size, None, false)
 }
 
-fn watch_session_flags(quality: &str, actual_size: bool, package: Option<&str>) -> Vec<String> {
+fn watch_session_flags(
+    quality: &str,
+    actual_size: bool,
+    package: Option<&str>,
+    phone_screen_off: bool,
+) -> Vec<String> {
     let mut args = stream_flags(quality, package.is_some());
     args.extend([
         "--fullscreen".into(),
         "--disable-screensaver".into(),
+        "--keep-active".into(),
+        "--video-buffer=200".into(),
+        "--audio-buffer=200".into(),
         if actual_size {
             "--render-fit=unscaled".into()
         } else {
             "--render-fit=letterbox".into()
         },
     ]);
+    if phone_screen_off {
+        args.push("--turn-screen-off".into());
+    }
     if let Some(package) = package {
         args.extend([
             "--new-display=1920x1080/240".into(),
@@ -296,6 +309,20 @@ fn parse_watch_apps(output: &str) -> Option<Vec<WatchApp>> {
         }
     }
     Some(apps)
+}
+
+fn playback_fps(line: &str) -> Option<&str> {
+    let value = line.trim().strip_prefix("INFO: ")?;
+    let (fps, rest) = value.split_once(" fps")?;
+    fps.parse::<u32>().ok()?;
+    if rest.is_empty() {
+        return Some(value);
+    }
+    rest.strip_prefix(" (+")?
+        .strip_suffix(" frames skipped)")?
+        .parse::<u32>()
+        .ok()?;
+    Some(value)
 }
 
 #[tauri::command]
@@ -355,6 +382,7 @@ pub fn start_watch(
     serial: String,
     actual_size: bool,
     package: Option<String>,
+    phone_screen_off: Option<bool>,
 ) -> Result<String, String> {
     if package
         .as_deref()
@@ -362,15 +390,17 @@ pub fn start_watch(
     {
         return Err("Choose an installed Android app.".into());
     }
+    let phone_screen_off = phone_screen_off.unwrap_or_default();
     launch_mirror(
         app,
         serial,
-        watch_session_flags("High", actual_size, package.as_deref()),
+        watch_session_flags("High", actual_size, package.as_deref(), phone_screen_off),
         MirrorOptions {
             watch: true,
             actual_size,
             fit_mode: if actual_size { "actual" } else { "fit" }.into(),
             virtual_app: package,
+            phone_screen_off,
             ..Default::default()
         },
     )
@@ -421,6 +451,9 @@ fn launch_mirror(
         let stdout_reader = std::thread::spawn(move || {
             if let Some(stream) = stdout {
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    if let Some(sample) = playback_fps(&line) {
+                        let _ = stdout_app.emit_to("main", "mirror-fps", sample);
+                    }
                     if line.contains("Texture") && !stdout_ready.swap(true, Ordering::SeqCst) {
                         let _ = show_overlay(&stdout_app);
                         let _ = stdout_app.emit("mirror-ready", ());
@@ -434,6 +467,10 @@ fn launch_mirror(
             let mut text = String::new();
             if let Some(stream) = stderr {
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    if let Some(sample) = playback_fps(&line) {
+                        let _ = stderr_app.emit_to("main", "mirror-fps", sample);
+                        continue;
+                    }
                     if line.contains("Texture") && !stderr_ready.swap(true, Ordering::SeqCst) {
                         let _ = show_overlay(&stderr_app);
                         let _ = stderr_app.emit("mirror-ready", ());
@@ -487,6 +524,7 @@ fn launch_mirror(
         if let Ok(mut slot) = session().lock() {
             let _ = app.emit("mirror-ended", serde_json::json!({
                 "message": message, "disconnected": disconnected, "serial": serial, "watch": mirror.watch,
+                "phone_screen_off": mirror.phone_screen_off,
                 "package": mirror.virtual_app, "failed": !ready.load(Ordering::SeqCst) && !STOP_REQUESTED.load(Ordering::SeqCst),
             }));
             if let Ok(mut serial) = current_serial().lock() {
@@ -623,7 +661,12 @@ pub async fn update_mirror_view(
             if cleared {
                 let actual_size = fit_mode == "actual";
                 let mut flags = if old.watch {
-                    watch_session_flags(&quality, actual_size, old.virtual_app.as_deref())
+                    watch_session_flags(
+                        &quality,
+                        actual_size,
+                        old.virtual_app.as_deref(),
+                        old.phone_screen_off,
+                    )
                 } else {
                     let mut flags = preset_flags(&quality);
                     flags.push(if actual_size {
@@ -691,8 +734,20 @@ pub fn scrcpy_available(app: &AppHandle) -> bool {
 mod tests {
     use super::{
         center_crop, overlay_height, overlay_width, parse_display_size, parse_watch_apps,
-        valid_package_name, watch_flags, watch_session_flags,
+        playback_fps, valid_package_name, watch_flags, watch_session_flags,
     };
+
+    #[test]
+    fn recognizes_playback_samples_without_mistaking_server_logs_for_samples() {
+        assert_eq!(playback_fps("INFO: 0 fps"), Some("0 fps"));
+        assert_eq!(
+            playback_fps("INFO: 41 fps (+7 frames skipped)"),
+            Some("41 fps (+7 frames skipped)")
+        );
+        assert_eq!(playback_fps("INFO: FPS counter started"), None);
+        assert_eq!(playback_fps("[server] INFO: 60 fps"), None);
+        assert_eq!(playback_fps("INFO: 60 fps target"), None);
+    }
 
     #[test]
     fn reads_inline_and_wrapped_android_app_labels() {
@@ -707,10 +762,14 @@ mod tests {
 
     #[test]
     fn virtual_watch_starts_the_exact_app_at_1080p() {
-        let flags = watch_session_flags("High", false, Some("org.example.player"));
+        let flags = watch_session_flags("High", false, Some("org.example.player"), true);
         for flag in [
             "--fullscreen",
             "--render-fit=letterbox",
+            "--keep-active",
+            "--turn-screen-off",
+            "--video-buffer=200",
+            "--audio-buffer=200",
             "--new-display=1920x1080/240",
             "--start-app=org.example.player",
         ] {
@@ -747,13 +806,29 @@ mod tests {
     #[test]
     fn watch_profile_preserves_automatic_rotation_and_audio() {
         let flags = watch_flags(false);
-        for required in ["--fullscreen", "--disable-screensaver", "1080", "60"] {
+        for required in [
+            "--fullscreen",
+            "--disable-screensaver",
+            "--keep-active",
+            "--video-buffer=200",
+            "--audio-buffer=200",
+            "1080",
+            "60",
+        ] {
             assert!(flags.iter().any(|v| v == required));
         }
         assert!(flags.contains(&"--render-fit=letterbox".to_string()));
+        assert!(!flags.iter().any(|flag| flag == "--turn-screen-off"));
+        let screen_off = watch_session_flags("High", false, None, true);
+        assert!(screen_off.iter().any(|flag| flag == "--turn-screen-off"));
         assert!(watch_flags(true).contains(&"--render-fit=unscaled".to_string()));
         assert!(!flags
             .iter()
             .any(|v| v.contains("orientation") || v == "--no-audio"));
+        assert!(!super::preset_flags("High")
+            .iter()
+            .any(|flag| flag.contains("-buffer")
+                || flag == "--keep-active"
+                || flag == "--turn-screen-off"));
     }
 }
