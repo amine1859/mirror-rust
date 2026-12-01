@@ -260,6 +260,24 @@ function wire() {
   el('watch-open-apps').addEventListener('click', loadWatchApps);
   el('watch-retry').addEventListener('click', loadWatchApps);
   el('watch-search').addEventListener('input', renderWatchApps);
+  el('check-lock').addEventListener('click', async () => {
+    const button = el('check-lock');
+    const result = el('lock-check-status');
+    const device = state.selected;
+    if (!device) { result.textContent = 'Find and authorize your phone first.'; return; }
+    button.disabled = true;
+    result.textContent = 'Checking…';
+    try {
+      await connectForMirror(device);
+      const locked = await call('check_phone_lock', { serial: device.serial });
+      result.textContent = locked === null ? 'Lock-screen state unavailable.'
+        : locked ? 'Android lock screen is showing.' : 'Android lock screen is clear.';
+    } catch (error) {
+      result.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
   el('pair').addEventListener('click', pair); el('connect').addEventListener('click', connect);
   el('resume-mirroring').addEventListener('change', async (event) => {
     state.settings.resume_mirroring = event.target.checked;
@@ -275,6 +293,7 @@ async function init() {
   wire();
   await window.__TAURI__.event.listen('mirror-started', () => { state.active = true; render(); message('Connecting…'); });
   await window.__TAURI__.event.listen('mirror-fps', ({ payload }) => log(`Playback · ${payload}`));
+  await window.__TAURI__.event.listen('mirror-note', ({ payload }) => { message(payload); log(payload); });
   await window.__TAURI__.event.listen('mirror-ready', async () => { state.active = true; render(); message('Mirroring your phone.'); log('Video stream ready'); try { state.minimizedForMirror = true; await currentWindow.minimize(); } catch (error) { state.minimizedForMirror = false; log(error.message || String(error)); } });
   await window.__TAURI__.event.listen('mirror-ended', async ({ payload }) => {
     state.active = false;

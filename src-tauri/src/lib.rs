@@ -34,6 +34,7 @@ pub fn run() {
             environment,
             devices::discover_devices,
             devices::list_devices,
+            devices::check_phone_lock,
             devices::connect_device,
             devices::pair_device,
             devices::disconnect_device,

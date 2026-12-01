@@ -12,6 +12,7 @@ This is the Rust rewrite. The original Python implementation lives in [Rfannn/mi
 - Watch on Monitor can open a selected Android app on a separate 1920×1080 virtual display. Choose **Mirror Phone** to show the connected phone's current screen instead.
 - Watch on Monitor adds 200 ms audio and video buffers to absorb brief delays during playback.
 - Watch on Monitor keeps the stream active during phone inactivity. **Turn off phone screen while watching** blanks the phone panel while the session stays active.
+- **Settings → Connection details → Check phone lock screen** reports whether Android is showing its lock screen.
 - Offers a glass control strip for navigation, volume, screenshots, quality and proportional scaling.
 - Checks the GitHub beta channel for signed updates on launch and hourly, then installs them when the mirror is idle.
 

@@ -2,12 +2,57 @@ use tauri::WebviewWindow;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, POINT, RECT},
     Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+    UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        VK_CONTROL, VK_LMENU, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    },
     UI::WindowsAndMessaging::{
         EnumWindows, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
         IsIconic, IsWindowVisible, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,
         SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
     },
 };
+
+pub fn blank_phone_display(pid: u32) -> bool {
+    const O: u16 = b'O' as u16;
+    let input = |key, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let release = [input(O, KEYEVENTF_KEYUP), input(VK_LMENU, KEYEVENTF_KEYUP)];
+    let keys = [input(VK_LMENU, 0), input(O, 0), release[0], release[1]];
+    let size = std::mem::size_of::<INPUT>() as i32;
+    let mut owner = 0;
+    unsafe {
+        let foreground = GetForegroundWindow();
+        if foreground.is_null() || IsWindowVisible(foreground) == 0 {
+            return false;
+        }
+        GetWindowThreadProcessId(foreground, &mut owner);
+        if owner != pid
+            || [O, VK_MENU, VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
+                .iter()
+                .any(|&key| GetAsyncKeyState(i32::from(key)) < 0)
+            || GetForegroundWindow() != foreground
+        {
+            return false;
+        }
+        match SendInput(keys.len() as u32, keys.as_ptr(), size) {
+            0 => false,
+            4 => true,
+            _ => {
+                SendInput(release.len() as u32, release.as_ptr(), size);
+                true
+            }
+        }
+    }
+}
 
 struct WindowSearch {
     pid: u32,

@@ -228,15 +228,10 @@ fn stream_flags(preset: &str, virtual_display: bool) -> Vec<String> {
 
 /// Fullscreen playback with automatic phone orientation and buffering for jitter.
 pub fn watch_flags(actual_size: bool) -> Vec<String> {
-    watch_session_flags("High", actual_size, None, false)
+    watch_session_flags("High", actual_size, None)
 }
 
-fn watch_session_flags(
-    quality: &str,
-    actual_size: bool,
-    package: Option<&str>,
-    phone_screen_off: bool,
-) -> Vec<String> {
+fn watch_session_flags(quality: &str, actual_size: bool, package: Option<&str>) -> Vec<String> {
     let mut args = stream_flags(quality, package.is_some());
     args.extend([
         "--fullscreen".into(),
@@ -250,9 +245,6 @@ fn watch_session_flags(
             "--render-fit=letterbox".into()
         },
     ]);
-    if phone_screen_off {
-        args.push("--turn-screen-off".into());
-    }
     if let Some(package) = package {
         args.extend([
             "--new-display=1920x1080/240".into(),
@@ -394,7 +386,7 @@ pub fn start_watch(
     launch_mirror(
         app,
         serial,
-        watch_session_flags("High", actual_size, package.as_deref(), phone_screen_off),
+        watch_session_flags("High", actual_size, package.as_deref()),
         MirrorOptions {
             watch: true,
             actual_size,
@@ -446,11 +438,16 @@ fn launch_mirror(
     std::thread::spawn(move || {
         let app = thread_app;
         let ready = Arc::new(AtomicBool::new(false));
+        let app_start_requested = Arc::new(AtomicBool::new(mirror.virtual_app.is_none()));
+        let stdout_app_start = app_start_requested.clone();
         let stdout_app = app.clone();
         let stdout_ready = ready.clone();
         let stdout_reader = std::thread::spawn(move || {
             if let Some(stream) = stdout {
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    if line.starts_with("[server] INFO: Starting app \"") {
+                        stdout_app_start.store(true, Ordering::SeqCst);
+                    }
                     if let Some(sample) = playback_fps(&line) {
                         let _ = stdout_app.emit_to("main", "mirror-fps", sample);
                     }
@@ -483,6 +480,12 @@ fn launch_mirror(
             }
             text
         });
+        #[cfg(windows)]
+        let mut screen_off = mirror
+            .phone_screen_off
+            .then_some(None::<std::time::Instant>);
+        #[cfg(windows)]
+        let mut screen_off_ready_since = None;
         let outcome = loop {
             let mut slot = match session().lock() {
                 Ok(slot) => slot,
@@ -497,6 +500,25 @@ fn launch_mirror(
                     #[cfg(windows)]
                     if let Some(overlay) = app.get_webview_window("mirror-controls") {
                         crate::mirror_window::follow(pid, &overlay);
+                    }
+                    #[cfg(windows)]
+                    if let Some(ref mut since) = screen_off {
+                        if ready.load(Ordering::SeqCst) && !STOP_REQUESTED.load(Ordering::SeqCst) {
+                            let elapsed =
+                                since.get_or_insert_with(std::time::Instant::now).elapsed();
+                            if elapsed >= Duration::from_secs(10) {
+                                screen_off = None;
+                                let _ = app.emit("mirror-note", "Phone display stayed on. Press Left Alt + O in the viewer when the picture is visible.");
+                            } else if app_start_requested.load(Ordering::SeqCst)
+                                && screen_off_ready_since
+                                    .get_or_insert_with(std::time::Instant::now)
+                                    .elapsed()
+                                    >= Duration::from_millis(1500)
+                                && crate::mirror_window::blank_phone_display(pid)
+                            {
+                                screen_off = None;
+                            }
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -661,12 +683,7 @@ pub async fn update_mirror_view(
             if cleared {
                 let actual_size = fit_mode == "actual";
                 let mut flags = if old.watch {
-                    watch_session_flags(
-                        &quality,
-                        actual_size,
-                        old.virtual_app.as_deref(),
-                        old.phone_screen_off,
-                    )
+                    watch_session_flags(&quality, actual_size, old.virtual_app.as_deref())
                 } else {
                     let mut flags = preset_flags(&quality);
                     flags.push(if actual_size {
@@ -762,12 +779,11 @@ mod tests {
 
     #[test]
     fn virtual_watch_starts_the_exact_app_at_1080p() {
-        let flags = watch_session_flags("High", false, Some("org.example.player"), true);
+        let flags = watch_session_flags("High", false, Some("org.example.player"));
         for flag in [
             "--fullscreen",
             "--render-fit=letterbox",
             "--keep-active",
-            "--turn-screen-off",
             "--video-buffer=200",
             "--audio-buffer=200",
             "--new-display=1920x1080/240",
@@ -776,6 +792,7 @@ mod tests {
             assert!(flags.iter().any(|arg| arg == flag));
         }
         assert!(flags.windows(2).any(|pair| pair == ["--max-size", "1920"]));
+        assert!(!flags.iter().any(|flag| flag == "--turn-screen-off"));
         assert!(watch_flags(false)
             .iter()
             .all(|arg| !arg.starts_with("--new-display")));
@@ -819,8 +836,6 @@ mod tests {
         }
         assert!(flags.contains(&"--render-fit=letterbox".to_string()));
         assert!(!flags.iter().any(|flag| flag == "--turn-screen-off"));
-        let screen_off = watch_session_flags("High", false, None, true);
-        assert!(screen_off.iter().any(|flag| flag == "--turn-screen-off"));
         assert!(watch_flags(true).contains(&"--render-fit=unscaled".to_string()));
         assert!(!flags
             .iter()

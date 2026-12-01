@@ -22,6 +22,69 @@ pub fn model_from_info(info: &str) -> String {
     String::new()
 }
 
+fn keyguard_showing(policy: &str) -> Option<bool> {
+    let mut delegate_indent = None;
+    let mut legacy = None;
+    for line in policy.lines().filter(|line| !line.trim().is_empty()) {
+        let field = line.trim();
+        let indent = line.len() - line.trim_start().len();
+        if field == "KeyguardServiceDelegate" || field == "KeyguardServiceDelegate:" {
+            delegate_indent = Some(indent);
+        } else if let Some(parent) = delegate_indent {
+            if indent <= parent {
+                delegate_indent = None;
+            } else if let Some(value) = field.strip_prefix("showing=") {
+                return value.parse().ok();
+            }
+        }
+        if let Some(value) = field.strip_prefix("mShowingLockscreen=") {
+            legacy = value.parse().ok();
+        }
+    }
+    legacy
+}
+
+#[tauri::command]
+pub async fn check_phone_lock(app: AppHandle, serial: String) -> Result<Option<bool>, String> {
+    if serial.is_empty() {
+        return Err("Choose an authorized phone first.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let (policy, _, ok) = run(
+            &tool(&app, "adb"),
+            &["-s", &serial, "shell", "dumpsys", "window", "policy"],
+        )?;
+        if !ok {
+            return Err("Couldn’t read the lock screen. Check the phone connection.".into());
+        }
+        Ok(keyguard_showing(&policy))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::keyguard_showing;
+
+    #[test]
+    fn reads_keyguard_state_without_confusing_other_windows() {
+        assert_eq!(
+            keyguard_showing("showing=true\n  KeyguardServiceDelegate\n    showing=false\n"),
+            Some(false)
+        );
+        assert_eq!(
+            keyguard_showing("  KeyguardServiceDelegate:\n    showing=true\n"),
+            Some(true)
+        );
+        assert_eq!(keyguard_showing("  mShowingLockscreen=true\n"), Some(true));
+        assert_eq!(
+            keyguard_showing("Permission Denial\n  showing=true\n"),
+            None
+        );
+    }
+}
+
 fn split_serial(serial: &str) -> (String, String) {
     match serial.rsplit_once(':') {
         Some((ip, port)) => (ip.to_string(), port.to_string()),
