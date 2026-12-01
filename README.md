@@ -19,7 +19,7 @@ Android may block capture of protected video, audio, or the PIN screen. Unlock o
 ## Requirements
 
 - Windows 10 or 11
-- Rust 1.90 or newer
+- Rust 1.92 or newer
 - Node.js is not required: the frontend is plain HTML, CSS and JavaScript, and Tauri serves it directly
 
 adb and scrcpy ship with the app. You do not need the Android SDK.

@@ -46,9 +46,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # cargo tauri is a subcommand, so the CLI has to be installed separately.
-      - name: Install Tauri CLI
-        run: cargo install tauri-cli --version "^2" --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - uses: actions/cache@v4
         with:
@@ -64,7 +64,7 @@ jobs:
         run: ./scripts/setup-scrcpy.ps1
 
       - name: Build installer
-        run: cargo tauri build --bundles nsis
+        run: npx --yes @tauri-apps/cli@2.13.0 build --bundles nsis -- --locked
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
