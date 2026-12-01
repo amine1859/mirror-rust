@@ -12,6 +12,18 @@
         <div class="footer-links"><button class="link" id="help-open">How to connect</button><span>·</span><button class="link" id="settings-open">Settings</button><span>·</span><button class="link" id="refresh">Find devices</button></div>
       </div>
     </section>
+    <section id="watch-picker" class="screen sub-screen" hidden aria-labelledby="watch-title">
+      <div class="sub-head"><button class="back" data-back aria-label="Back">‹</button><h2 id="watch-title">Watch on Monitor</h2></div>
+      <button class="secondary device-refresh" id="watch-phone">Mirror Phone</button>
+      <button class="primary device-refresh" id="watch-open-apps">Open App in 16:9</button>
+      <div class="watch-search detail-card" id="watch-search-card" hidden>
+        <label for="watch-search">Android apps</label>
+        <input type="search" id="watch-search" placeholder="Search apps" autocomplete="off" disabled>
+      </div>
+      <p class="sub-message" id="watch-status" role="status"></p>
+      <button class="secondary device-refresh" id="watch-retry" hidden>Try Again</button>
+      <div class="device-list watch-app-list" id="watch-apps"></div>
+    </section>
     <section id="setup" class="screen sub-screen" hidden aria-labelledby="setup-title"><div class="sub-head"><button class="back" data-back aria-label="Back">‹</button><h2 id="setup-title">Connect your phone</h2></div><p class="sub-intro">Choose how you’d like to connect. You only need to pair once for wireless debugging.</p>
       <div class="section-title">USB</div><div class="detail-card"><p>Connect a USB cable, enable <strong>USB debugging</strong> in Developer options, then approve the prompt on your phone.</p><button class="inline-button" id="usb-refresh">Find my phone</button></div>
       <div class="section-title">Wi-Fi <span>Android 11 or later</span></div><div class="detail-card"><p>On your phone, open <strong>Developer options → Wireless debugging</strong>. Both devices should be on the same network.</p>

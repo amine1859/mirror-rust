@@ -27,7 +27,22 @@ document.querySelectorAll('[data-action]').forEach((button) => button.addEventLi
   } catch (error) { if (!expanded) await setExpanded(true); status.textContent = String(error); }
   finally { button.disabled = false; }
 }));
-invoke('mirror_options').then((value) => { quality.value = value.quality; fit.value = value.fit_mode || (value.actual_size ? 'actual' : 'fit'); }).catch((error) => { status.textContent = String(error); });
+invoke('mirror_options').then((value) => {
+  quality.value = value.quality;
+  fit.value = value.fit_mode || (value.actual_size ? 'actual' : 'fit');
+  if (value.virtual_app) {
+    document.querySelector('.settings-header strong').textContent = 'Virtual display';
+    document.querySelector('.crop-note').hidden = true;
+    for (const option of fit.options) {
+      if (option.value === 'fit') option.textContent = 'Fit display';
+      if (option.value === 'zoom_16_9' || option.value === 'fill') option.hidden = true;
+    }
+    for (const action of ['back', 'home', 'recent', 'screenshot', 'play-pause']) {
+      document.querySelector(`[data-action="${action}"]`).hidden = true;
+    }
+    document.querySelector('.separator').hidden = true;
+  }
+}).catch((error) => { status.textContent = String(error); });
 apply.addEventListener('click', async () => {
   apply.disabled = true; apply.textContent = 'Restarting…';
   try { await invoke('update_mirror_view', { quality: quality.value, fitMode: fit.value }); }

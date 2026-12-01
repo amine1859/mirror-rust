@@ -4,3 +4,9 @@
 
 .detail-card .toggle-setting { display: flex; flex-direction: row; align-items: center; margin: 0; }
 .detail-card .toggle-setting input { width: 16px; height: 16px; margin: 0 4px 0 0; accent-color: #1674d1; }
+.watch-search { margin-top: 16px; }
+.watch-search label { margin: 0 0 6px; }
+.watch-app-list { margin-top: 0; }
+.watch-app-list .device-item { gap: 12px; }
+.watch-app-list strong { overflow-wrap: anywhere; }
+#watch-status:empty { display: none; }

@@ -31,17 +31,22 @@ pub struct MirrorOptions {
     actual_size: bool,
     fit_mode: String,
     watch: bool,
+    virtual_app: Option<String>,
 }
-static OPTIONS: OnceLock<Mutex<MirrorOptions>> = OnceLock::new();
-fn options() -> &'static Mutex<MirrorOptions> {
-    OPTIONS.get_or_init(|| {
-        Mutex::new(MirrorOptions {
+impl Default for MirrorOptions {
+    fn default() -> Self {
+        Self {
             quality: "High".into(),
             actual_size: false,
             fit_mode: "fit".into(),
             watch: false,
-        })
-    })
+            virtual_app: None,
+        }
+    }
+}
+static OPTIONS: OnceLock<Mutex<MirrorOptions>> = OnceLock::new();
+fn options() -> &'static Mutex<MirrorOptions> {
+    OPTIONS.get_or_init(Mutex::default)
 }
 
 #[tauri::command]
@@ -139,6 +144,11 @@ pub fn mirror_control(app: AppHandle, action: String) -> Result<String, String> 
     if serial.is_empty() {
         return Err("No mirror session is running.".into());
     }
+    if mirror_options()?.virtual_app.is_some()
+        && !matches!(action.as_str(), "volume-down" | "volume-up")
+    {
+        return Err("Use the app window to control the virtual display.".into());
+    }
     if action == "screenshot" {
         return crate::actions::capture_screen(app, serial);
     }
@@ -186,6 +196,10 @@ pub const PRESETS: [Preset; 4] = [
 ];
 
 pub fn preset_flags(preset: &str) -> Vec<String> {
+    stream_flags(preset, false)
+}
+
+fn stream_flags(preset: &str, virtual_display: bool) -> Vec<String> {
     let chosen = PRESETS
         .iter()
         .find(|p| p.name.eq_ignore_ascii_case(preset))
@@ -194,7 +208,12 @@ pub fn preset_flags(preset: &str) -> Vec<String> {
     let mut args = Vec::new();
     if !chosen.resolution.is_empty() {
         args.push("--max-size".into());
-        args.push(chosen.resolution.into());
+        let max_size = if virtual_display && chosen.name == "High" {
+            "1920"
+        } else {
+            chosen.resolution
+        };
+        args.push(max_size.into());
     }
     if !chosen.fps.is_empty() {
         args.push("--max-fps".into());
@@ -207,7 +226,11 @@ pub fn preset_flags(preset: &str) -> Vec<String> {
 
 /// Fullscreen playback with automatic phone orientation and normal audio forwarding.
 pub fn watch_flags(actual_size: bool) -> Vec<String> {
-    let mut args = preset_flags("High");
+    watch_session_flags("High", actual_size, None)
+}
+
+fn watch_session_flags(quality: &str, actual_size: bool, package: Option<&str>) -> Vec<String> {
+    let mut args = stream_flags(quality, package.is_some());
     args.extend([
         "--fullscreen".into(),
         "--disable-screensaver".into(),
@@ -217,7 +240,99 @@ pub fn watch_flags(actual_size: bool) -> Vec<String> {
             "--render-fit=letterbox".into()
         },
     ]);
+    if let Some(package) = package {
+        args.extend([
+            "--new-display=1920x1080/240".into(),
+            "--no-vd-system-decorations".into(),
+            format!("--start-app={package}"),
+        ]);
+    }
     args
+}
+
+#[derive(Serialize)]
+pub struct WatchApp {
+    name: String,
+    package: String,
+}
+
+fn valid_package_name(package: &str) -> bool {
+    package.split('.').all(|segment| {
+        let mut bytes = segment.bytes();
+        bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+fn parse_watch_apps(output: &str) -> Option<Vec<WatchApp>> {
+    let mut lines = output
+        .lines()
+        .skip_while(|line| !line.ends_with("List of apps:"))
+        .peekable();
+    lines.next()?;
+    let mut apps = Vec::new();
+    while let Some(line) = lines.next() {
+        let line = line.trim();
+        let Some(row) = line.strip_prefix("* ").or_else(|| line.strip_prefix("- ")) else {
+            continue;
+        };
+        // scrcpy prints the package on a continuation line for long labels.
+        let (name, package) = if let Some(next) =
+            lines.next_if(|next| next.starts_with("    ") && valid_package_name(next.trim()))
+        {
+            (row, next.trim())
+        } else if let Some((name, package)) = row.rsplit_once("  ") {
+            (name.trim_end(), package)
+        } else {
+            continue;
+        };
+        if !name.is_empty() && valid_package_name(package) {
+            apps.push(WatchApp {
+                name: name.into(),
+                package: package.into(),
+            });
+        }
+    }
+    Some(apps)
+}
+
+#[tauri::command]
+pub async fn list_watch_apps(app: AppHandle, serial: String) -> Result<Vec<WatchApp>, String> {
+    if serial.is_empty() {
+        return Err("Choose a connected phone first.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = session()
+            .try_lock()
+            .map_err(|_| "The phone is busy. Try again in a moment.")?;
+        if guard.is_some() {
+            return Err("Close the mirror before opening another app.".into());
+        }
+        let (sdk, _, ok) = crate::tools::run(
+            &tool(&app, "adb"),
+            &["-s", &serial, "shell", "getprop", "ro.build.version.sdk"],
+        )?;
+        if ok && sdk.parse::<u32>().is_ok_and(|version| version < 29) {
+            return Err("Opening an app on a virtual display requires Android 10 or later.".into());
+        }
+        let (out, err, ok) =
+            crate::tools::run(&tool(&app, "scrcpy"), &["-s", &serial, "--list-apps"])?;
+        if !ok {
+            return Err(format!(
+                "Couldn’t read apps from your phone. {}",
+                if err.is_empty() { out } else { err }
+            ));
+        }
+        parse_watch_apps(&out)
+            .or_else(|| parse_watch_apps(&err))
+            .ok_or_else(|| {
+                "Couldn’t read apps from your phone. Check the connection and try again.".into()
+            })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Start scrcpy detached. Returns immediately so the UI stays responsive.
@@ -227,23 +342,37 @@ pub fn start_mirror(app: AppHandle, serial: String, preset: String) -> Result<St
         app,
         serial,
         preset_flags(&preset),
-        &preset,
-        false,
-        false,
-        "fit",
+        MirrorOptions {
+            quality: preset,
+            ..Default::default()
+        },
     )
 }
 
 #[tauri::command]
-pub fn start_watch(app: AppHandle, serial: String, actual_size: bool) -> Result<String, String> {
+pub fn start_watch(
+    app: AppHandle,
+    serial: String,
+    actual_size: bool,
+    package: Option<String>,
+) -> Result<String, String> {
+    if package
+        .as_deref()
+        .is_some_and(|name| !valid_package_name(name))
+    {
+        return Err("Choose an installed Android app.".into());
+    }
     launch_mirror(
         app,
         serial,
-        watch_flags(actual_size),
-        "High",
-        true,
-        actual_size,
-        if actual_size { "actual" } else { "fit" },
+        watch_session_flags("High", actual_size, package.as_deref()),
+        MirrorOptions {
+            watch: true,
+            actual_size,
+            fit_mode: if actual_size { "actual" } else { "fit" }.into(),
+            virtual_app: package,
+            ..Default::default()
+        },
     )
 }
 
@@ -251,10 +380,7 @@ fn launch_mirror(
     app: AppHandle,
     serial: String,
     flags: Vec<String>,
-    preset: &str,
-    watch: bool,
-    actual_size: bool,
-    fit_mode: &str,
+    mirror: MirrorOptions,
 ) -> Result<String, String> {
     let scrcpy = tool(&app, "scrcpy");
     let mut args: Vec<String> = Vec::new();
@@ -264,7 +390,9 @@ fn launch_mirror(
     }
     args.extend(flags);
 
-    let mut guard = session().lock().map_err(|_| "session lock failed")?;
+    let mut guard = session()
+        .try_lock()
+        .map_err(|_| "The phone is busy. Try again in a moment.")?;
     if guard.is_some() {
         return Err("A mirror session is already running. Stop it first.".into());
     }
@@ -275,13 +403,9 @@ fn launch_mirror(
         .spawn()
         .map_err(|e| format!("could not start scrcpy: {e}"))?;
     *current_serial().lock().map_err(|_| "session lock failed")? = serial.clone();
-    *options().lock().map_err(|_| "session lock failed")? = MirrorOptions {
-        quality: preset.into(),
-        actual_size,
-        fit_mode: fit_mode.into(),
-        watch,
-    };
+    *options().lock().map_err(|_| "session lock failed")? = mirror.clone();
     let pid = child.id();
+    let started = format!("scrcpy started with {} preset (pid {pid})", mirror.quality);
     let stderr = child.stderr.take();
     let stdout = child.stdout.take();
     STOP_REQUESTED.store(false, Ordering::SeqCst);
@@ -362,7 +486,8 @@ fn launch_mirror(
         }
         if let Ok(mut slot) = session().lock() {
             let _ = app.emit("mirror-ended", serde_json::json!({
-                "message": message, "disconnected": disconnected, "serial": serial, "watch": watch,
+                "message": message, "disconnected": disconnected, "serial": serial, "watch": mirror.watch,
+                "package": mirror.virtual_app, "failed": !ready.load(Ordering::SeqCst) && !STOP_REQUESTED.load(Ordering::SeqCst),
             }));
             if let Ok(mut serial) = current_serial().lock() {
                 serial.clear();
@@ -370,7 +495,7 @@ fn launch_mirror(
             *slot = None;
         }
     });
-    Ok(format!("scrcpy started with {preset} preset (pid {pid})"))
+    Ok(started)
 }
 
 #[tauri::command]
@@ -459,6 +584,9 @@ pub async fn update_mirror_view(
     if serial.is_empty() {
         return Err("No mirror session is running".into());
     }
+    if old.virtual_app.is_some() && !matches!(fit_mode.as_str(), "fit" | "actual") {
+        return Err("Choose Fit display or Actual pixels for the virtual display.".into());
+    }
     let crop = if fit_mode == "zoom_16_9" || fit_mode == "fill" {
         let (out, err, ok) =
             crate::tools::run(&tool(&app, "adb"), &["-s", &serial, "shell", "wm", "size"])?;
@@ -491,32 +619,33 @@ pub async fn update_mirror_view(
     stop_mirror()?;
     tauri::async_runtime::spawn_blocking(move || {
         for _ in 0..100 {
-            let cleared = current_serial()
-                .lock()
-                .map(|s| s.is_empty())
-                .unwrap_or(false);
+            let cleared = session().lock().map(|slot| slot.is_none()).unwrap_or(false);
             if cleared {
-                let mut flags = preset_flags(&quality);
-                if old.watch {
-                    flags.extend(["--fullscreen".into(), "--disable-screensaver".into()]);
-                }
+                let actual_size = fit_mode == "actual";
+                let mut flags = if old.watch {
+                    watch_session_flags(&quality, actual_size, old.virtual_app.as_deref())
+                } else {
+                    let mut flags = preset_flags(&quality);
+                    flags.push(if actual_size {
+                        "--render-fit=unscaled".into()
+                    } else {
+                        "--render-fit=letterbox".into()
+                    });
+                    flags
+                };
                 if let Some(crop) = crop {
                     flags.push(crop);
                 }
-                let actual_size = fit_mode == "actual";
-                flags.push(if actual_size {
-                    "--render-fit=unscaled".into()
-                } else {
-                    "--render-fit=letterbox".into()
-                });
                 return launch_mirror(
                     app,
                     serial,
                     flags,
-                    &quality,
-                    old.watch,
-                    actual_size,
-                    &fit_mode,
+                    MirrorOptions {
+                        quality,
+                        actual_size,
+                        fit_mode,
+                        ..old
+                    },
                 )
                 .map(|_| ());
             }
@@ -560,7 +689,41 @@ pub fn scrcpy_available(app: &AppHandle) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{center_crop, overlay_height, overlay_width, parse_display_size, watch_flags};
+    use super::{
+        center_crop, overlay_height, overlay_width, parse_display_size, parse_watch_apps,
+        valid_package_name, watch_flags, watch_session_flags,
+    };
+
+    #[test]
+    fn reads_inline_and_wrapped_android_app_labels() {
+        let output = "scrcpy 5.0.1\n[server] INFO: List of apps:\n * Camera                   com.android.camera\n - Media Player (TV)        org.example.player\n - A long international label (日本語)\n                                  com.example.long_name\n";
+        let apps = parse_watch_apps(output).unwrap();
+        assert_eq!(apps.len(), 3);
+        assert_eq!(apps[1].name, "Media Player (TV)");
+        assert_eq!(apps[2].name, "A long international label (日本語)");
+        assert_eq!(apps[2].package, "com.example.long_name");
+        assert!(parse_watch_apps("ERROR: Device disconnected").is_none());
+    }
+
+    #[test]
+    fn virtual_watch_starts_the_exact_app_at_1080p() {
+        let flags = watch_session_flags("High", false, Some("org.example.player"));
+        for flag in [
+            "--fullscreen",
+            "--render-fit=letterbox",
+            "--new-display=1920x1080/240",
+            "--start-app=org.example.player",
+        ] {
+            assert!(flags.iter().any(|arg| arg == flag));
+        }
+        assert!(flags.windows(2).any(|pair| pair == ["--max-size", "1920"]));
+        assert!(watch_flags(false)
+            .iter()
+            .all(|arg| !arg.starts_with("--new-display")));
+        assert!(valid_package_name("org.example.player"));
+        assert!(!valid_package_name("+org.example.player"));
+        assert!(!valid_package_name("org..example"));
+    }
     #[test]
     fn overlay_sizes_fit_controls() {
         assert_eq!(overlay_width(false), overlay_width(true));

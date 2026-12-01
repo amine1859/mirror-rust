@@ -59,6 +59,8 @@ function renderDeviceList() {
   });
 }
 let reconnectGeneration = 0;
+let watchRequest = 0;
+let watchApps = [];
 
 function cancelReconnect() {
   reconnectGeneration += 1;
@@ -66,19 +68,86 @@ function cancelReconnect() {
   render();
 }
 
-async function start(watch = false, device = state.selected) {
+async function connectForMirror(device) {
+  if (device.source === 'mdns') await call('connect_device', { ip: device.ip, port: device.port });
+  if (device.source === 'adb' && device.state !== 'device') throw new Error('Approve debugging on your phone first.');
+}
+
+function renderWatchApps() {
+  const search = el('watch-search').value.trim().toLocaleLowerCase();
+  const list = el('watch-apps');
+  const matches = watchApps.filter(({ name, package: id }) =>
+    name.toLocaleLowerCase().includes(search) || id.toLowerCase().includes(search));
+  list.replaceChildren(...matches.map(({ name, package: id }) => {
+    const button = document.createElement('button');
+    button.className = 'device-item';
+    const label = document.createElement('strong');
+    label.textContent = name;
+    const arrow = document.createElement('span');
+    arrow.textContent = '›';
+    arrow.setAttribute('aria-hidden', 'true');
+    button.append(label, arrow);
+    button.addEventListener('click', () => { show('home'); void start(true, state.selected, id); });
+    return button;
+  }));
+  el('watch-status').textContent = matches.length ? '' : search ? 'No apps match your search.' : 'No launchable apps found.';
+}
+
+function openWatch() {
+  cancelReconnect();
+  watchRequest += 1;
+  el('watch-open-apps').hidden = false;
+  el('watch-phone').disabled = false;
+  el('watch-search-card').hidden = true;
+  el('watch-apps').replaceChildren();
+  el('watch-retry').hidden = true;
+  el('watch-status').textContent = '';
+  show('watch-picker');
+}
+
+async function loadWatchApps() {
+  const device = state.selected;
+  if (!device || state.active || state.starting) return;
+  const request = ++watchRequest;
+  watchApps = [];
+  el('watch-search').value = '';
+  el('watch-search').disabled = true;
+  el('watch-apps').replaceChildren();
+  el('watch-retry').hidden = true;
+  el('watch-open-apps').hidden = true;
+  el('watch-phone').disabled = true;
+  el('watch-search-card').hidden = false;
+  el('watch-status').textContent = 'Getting apps from your phone…';
+  try {
+    await connectForMirror(device);
+    if (request !== watchRequest || el('watch-picker').hidden) return;
+    const apps = await call('list_watch_apps', { serial: device.serial });
+    if (request !== watchRequest || el('watch-picker').hidden) return;
+    watchApps = apps.sort((first, second) => first.name.localeCompare(second.name));
+    el('watch-search').disabled = !watchApps.length;
+    renderWatchApps();
+  } catch (error) {
+    if (request !== watchRequest || el('watch-picker').hidden) return;
+    el('watch-status').textContent = error.message;
+    el('watch-retry').hidden = false;
+    log(error.message);
+  } finally {
+    if (request === watchRequest) el('watch-phone').disabled = false;
+  }
+}
+
+async function start(watch = false, device = state.selected, packageName = null) {
   if (!device || state.active || state.starting) return;
   cancelReconnect();
   state.starting = true;
   render();
   try {
     message('Connecting to your phone…');
-    if (device.source === 'mdns') await call('connect_device', { ip: device.ip, port: device.port });
-    if (device.source === 'adb' && device.state !== 'device') throw new Error('Approve debugging on your phone first.');
+    await connectForMirror(device);
     state.settings.last_device = device.serial;
     await save();
     await call(watch ? 'start_watch' : 'start_mirror', watch
-      ? { serial: device.serial, actualSize: false }
+      ? { serial: device.serial, actualSize: false, package: packageName }
       : { serial: device.serial, preset: state.settings.quality });
   } catch (error) {
     message(error.message, true);
@@ -89,7 +158,7 @@ async function start(watch = false, device = state.selected) {
   }
 }
 
-async function reconnect(serial, watch = false) {
+async function reconnect(serial, watch = false, packageName = null) {
   const generation = ++reconnectGeneration;
   state.reconnecting = true;
   render();
@@ -104,7 +173,7 @@ async function reconnect(serial, watch = false) {
     if (phone?.state === 'device') {
       await selectDevice(phone, false);
       if (generation !== reconnectGeneration || state.active) return;
-      await start(watch, phone);
+      await start(watch, phone, packageName);
       return;
     }
     if (phone?.state === 'unauthorized') {
@@ -176,7 +245,11 @@ function wire() {
   el('help-open').addEventListener('click', () => show('setup')); el('settings-open').addEventListener('click', () => show('settings')); el('choose-device').addEventListener('click', () => { renderDeviceList(); show('devices'); });
   document.querySelectorAll('[data-back]').forEach((button) => button.addEventListener('click', () => show('home')));
   el('refresh').addEventListener('click', () => discover()); el('usb-refresh').addEventListener('click', async () => { await discover(); show('home'); }); el('list-refresh').addEventListener('click', () => discover());
-  el('start').addEventListener('click', () => start(false)); el('watch').addEventListener('click', () => start(true)); el('stop').addEventListener('click', stop);
+  el('start').addEventListener('click', () => start(false)); el('watch').addEventListener('click', openWatch); el('stop').addEventListener('click', stop);
+  el('watch-phone').addEventListener('click', () => { show('home'); void start(true); });
+  el('watch-open-apps').addEventListener('click', loadWatchApps);
+  el('watch-retry').addEventListener('click', loadWatchApps);
+  el('watch-search').addEventListener('input', renderWatchApps);
   el('pair').addEventListener('click', pair); el('connect').addEventListener('click', connect);
   el('resume-mirroring').addEventListener('change', async (event) => {
     state.settings.resume_mirroring = event.target.checked;
@@ -195,14 +268,18 @@ async function init() {
   await window.__TAURI__.event.listen('mirror-ended', async ({ payload }) => {
     state.active = false;
     render();
-    message(payload.disconnected ? 'Phone disconnected.' : 'Mirroring ended.');
+    if (payload.failed && payload.package && !payload.disconnected) {
+      message('Couldn’t open the app on the virtual display. Try Mirror Phone in Watch on Monitor.', true);
+    } else {
+      message(payload.disconnected ? 'Phone disconnected.' : 'Mirroring ended.');
+    }
     log(payload.message);
     if (state.minimizedForMirror) {
       state.minimizedForMirror = false;
       try { await currentWindow.unminimize(); } catch (error) { log(error.message || String(error)); }
     }
     if (payload.disconnected && state.settings.resume_mirroring && !state.active) {
-      void reconnect(payload.serial, payload.watch);
+      void reconnect(payload.serial, payload.watch, payload.package);
     }
   });
   try { state.settings = { ...defaults, ...(await call('get_settings')) }; } catch { state.settings = { ...defaults }; }

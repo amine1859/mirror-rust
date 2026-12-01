@@ -41,6 +41,7 @@ pub fn run() {
             devices::restart_adb,
             scrcpy::start_mirror,
             scrcpy::start_watch,
+            scrcpy::list_watch_apps,
             scrcpy::stop_mirror,
             scrcpy::resize_mirror_controls,
             scrcpy::mirror_control,

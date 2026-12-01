@@ -9,6 +9,7 @@ This is the Rust rewrite. The original Python implementation lives in [Rfannn/mi
 - Finds connected Android phones and remembers the selected device.
 - Guides USB debugging and wireless pairing.
 - Mirrors the phone in a separate scrcpy window; Watch on Monitor starts fullscreen.
+- Watch on Monitor can open a selected Android app on a separate 1920×1080 virtual display. Choose **Mirror Phone** to show the connected phone's current screen instead.
 - Offers a glass control strip for navigation, volume, screenshots, quality and proportional scaling.
 - Checks the GitHub beta channel for signed updates on launch and hourly, then installs them when the mirror is idle.
 
