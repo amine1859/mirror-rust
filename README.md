@@ -1,21 +1,25 @@
-# Mirror-Rust
+# Continuum
 
-Android screen mirroring and control for the desktop, built with Tauri and powered by scrcpy.
+Continuum is an Android mirroring app for Windows, based on Mirror-Rust and powered by scrcpy.
 
 This is the Rust rewrite. The original Python implementation lives in [Rfannn/mirrorpy](https://github.com/Rfannn/mirrorpy) under `legacy/` and is no longer the primary target.
 
 ## What it does
 
-- Finds Android devices over USB and ADB mDNS, no manual IP entry
-- Pairs over wireless debugging and connects with one click
-- Mirrors through scrcpy with four quality presets
-- Screenshot, clipboard in both directions, file push, device info
-- Remembers your device, quality and appearance between sessions
+- Finds connected Android phones and remembers the selected device.
+- Guides USB debugging and wireless pairing.
+- Mirrors the phone in a separate scrcpy window; Watch on Monitor starts fullscreen.
+- Offers a glass control strip for navigation, volume, screenshots, quality and proportional scaling.
+- Checks the GitHub beta channel for signed updates on launch and hourly, then installs them when the mirror is idle.
+
+Install the current Windows beta from [GitHub Releases](https://github.com/amine1859/mirror-rust/releases).
+
+Android may block capture of protected video, audio, or the PIN screen. Unlock on the phone when needed.
 
 ## Requirements
 
 - Windows 10 or 11
-- Rust 1.77 or newer
+- Rust 1.90 or newer
 - Node.js is not required: the frontend is plain HTML, CSS and JavaScript, and Tauri serves it directly
 
 adb and scrcpy ship with the app. You do not need the Android SDK.
@@ -36,23 +40,40 @@ cargo tauri dev
 
 ### Binaries
 
-`src-tauri/tauri.conf.json` lists the scrcpy and adb files that get bundled as resources. During development they are read from the neighbouring `mirrorpy` checkout, so keep the two projects side by side:
+The project uses the official scrcpy 5.0.1 Windows distribution. To download it,
+verify its pinned SHA-256 hash and prepare the resources, run:
 
-```
-Documents/
-├── mirrorpy/          # Python version, holds adb.exe, scrcpy.exe
-└── mirror-rust/       # this project
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup-scrcpy.ps1
 ```
 
-To build without that checkout, copy `adb.exe`, `scrcpy.exe`, `scrcpy-server` and the scrcpy DLLs next to `tauri.conf.json` and update the resource paths.
+Install Rust, Microsoft C++ Build Tools, the Windows SDK and the Tauri CLI
+before running `cargo tauri dev` or `cargo tauri build`. The downloaded
+resource directory is ignored by Git.
+
+### Publish a Windows beta
+
+Set the same beta version in `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`.
+Build with Tauri CLI 2.13 or later and the original beta signing key in the
+local `TAURI_SIGNING_PRIVATE_KEY` environment variable (a path also works).
+
+```powershell
+cargo tauri build --bundles nsis --config src-tauri/tauri.release.conf.json
+```
+
+Push the matching `v<version>` source tag to the Continuum fork. Attach the
+generated installer and its `.sig` file to the GitHub prerelease, then run
+`./scripts/publish-beta-update.ps1` to update the beta feed. The feed uses a
+dedicated prerelease because GitHub's latest-release URL excludes prereleases.
 
 ## Architecture
 
 ```
 src/                       Frontend, served directly by Tauri
-├── index.html             Shell: title bar, sidebar, six sections
-├── styles.css             Glass theme, real backdrop blur
-└── app.js                 State, command calls, rendering
+├── index.html             Compact connection and setup screens
+├── styles.css             Glass-inspired visual styling
+├── app.js                 Connection and session flow
+└── overlay.*              Floating mirror controls
 
 src-tauri/src/             Backend
 ├── lib.rs                 Command registration
@@ -72,23 +93,21 @@ Settings live in the app config directory, not the install folder:
 
 | Preset | Resolution | Frame rate | Bitrate |
 |--------|-----------|------------|---------|
-| Low | 720 | 15 fps | 2 Mbps |
-| Medium | 720 | 30 fps | 4 Mbps |
+| Low | 720 | up to 30 fps | 2 Mbps |
+| Medium | 720 | up to 60 fps | 6 Mbps |
 | High | 1080 | 60 fps | 8 Mbps |
 | Ultra | device native | device native | 50 Mbps |
 
 ## Keyboard
 
-| Key | Action |
-|-----|--------|
-| Esc | Close |
-| F11 | Toggle fullscreen |
-| Ctrl+1 to Ctrl+6 | Switch section |
+Press `F11` in the mirror window to switch fullscreen. The glass controls dock outside the mirror when there's room. In fullscreen or when the window fills the available space, move the pointer to the top center to reveal them. The strip offers Fit phone, Zoom 16:9, Fill display and Actual pixels without stretching. Zoom uses a centered crop in the phone’s natural orientation and is intended for landscape playback; Fill display can crop the video edges. Changes restart the mirror.
 
-## Not implemented yet
-
-Record, volume control and app management are shown disabled rather than pretending to work. Everything else on the Quick Actions page is functional.
+The phone view is currently a separate scrcpy window. Behavior while the phone is locked differs from Apple’s iPhone Mirroring and depends on Android and the device.
 
 ## License
 
 Apache 2.0.
+
+### Black PIN or protected screen
+
+Android can prevent capture of the lock screen and other protected content. Unlock the phone on the device; the normal screen should reappear in the mirror.

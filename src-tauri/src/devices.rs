@@ -74,12 +74,17 @@ pub fn mdns_list(app: &AppHandle) -> Vec<Device> {
         return Vec::new();
     };
 
+    parse_mdns_services(&out)
+}
+
+/// Parse ADB mDNS service records, whose address is the last column.
+pub fn parse_mdns_services(output: &str) -> Vec<Device> {
     let mut devices = Vec::new();
-    for line in out.lines() {
+    for line in output.lines() {
         if !line.contains("_adb-tls-connect") && !line.contains("_adb._tcp") {
             continue;
         }
-        let Some(addr) = line.split_whitespace().next() else {
+        let Some(addr) = line.split_whitespace().last() else {
             continue;
         };
         let (ip, port) = split_serial(addr);
@@ -132,7 +137,10 @@ pub fn connect_device(app: AppHandle, ip: String, port: String) -> Result<String
     };
     let (out, err, ok) = run(&adb, &["connect", &target])?;
     let combined = format!("{out} {err}").to_lowercase();
-    if ok && (combined.contains("connected") || combined.contains("already")) {
+    if ok
+        && (combined.trim_start().starts_with("connected to ")
+            || combined.trim_start().starts_with("already connected to "))
+    {
         Ok(out)
     } else {
         Err(if out.is_empty() { err } else { out })

@@ -124,6 +124,89 @@ pub fn push_file(app: AppHandle, serial: String, path: String) -> Result<String,
     }
 }
 
+#[derive(serde::Serialize)]
+pub struct FileTransfer {
+    sent: usize,
+    total: usize,
+    folder: String,
+    errors: Vec<String>,
+}
+
+/// Choose files locally before transferring them to the selected Android device.
+#[tauri::command]
+pub async fn send_files(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+    serial: String,
+) -> Result<Option<FileTransfer>, String> {
+    if serial.trim().is_empty() {
+        return Err("Choose a connected phone first.".into());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(files) = app
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Send files to your phone")
+            .blocking_pick_files()
+        else {
+            return Ok(None);
+        };
+        if files.is_empty() {
+            return Ok(None);
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos();
+        // Each batch gets a fresh folder so it cannot replace existing files.
+        let folder_name = format!("Continuum-{stamp}");
+        let folder = format!("/sdcard/Download/{folder_name}");
+        let adb = tool(&app, "adb");
+        let (out, err, ok) = run(&adb, &["-s", &serial, "shell", "mkdir", &folder])?;
+        if !ok {
+            return Err(if err.is_empty() { out } else { err });
+        }
+
+        let mut transfer = FileTransfer {
+            sent: 0,
+            total: files.len(),
+            folder: format!("Downloads/{folder_name}"),
+            errors: Vec::new(),
+        };
+        let mut names = std::collections::HashSet::new();
+        for file in files {
+            let path = file.to_string();
+            let Some(name) = std::path::Path::new(&path).file_name() else {
+                transfer
+                    .errors
+                    .push("A selected file had no filename.".into());
+                continue;
+            };
+            if !names.insert(name.to_string_lossy().to_lowercase()) {
+                transfer.errors.push(format!(
+                    "Skipped duplicate filename: {}",
+                    name.to_string_lossy()
+                ));
+                continue;
+            }
+            let result = run(&adb, &["-s", &serial, "push", &path, &folder]);
+            match result {
+                Ok((_, _, true)) => transfer.sent += 1,
+                Ok((out, err, false)) => {
+                    transfer.errors.push(if err.is_empty() { out } else { err })
+                }
+                Err(error) => transfer.errors.push(error),
+            }
+        }
+        Ok(Some(transfer))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 pub fn pick_file(app: AppHandle) -> Option<String> {
     app.dialog()
@@ -162,4 +245,35 @@ pub fn open_folder(app: AppHandle, path: String) -> Result<(), String> {
     app.opener()
         .open_path(path, None::<&str>)
         .map_err(|e| e.to_string())
+}
+
+/// Map supported controls to fixed Android key events.
+pub fn control_key(action: &str) -> Option<&'static str> {
+    match action {
+        "home" => Some("KEYCODE_HOME"),
+        "back" => Some("KEYCODE_BACK"),
+        "recent" => Some("KEYCODE_APP_SWITCH"),
+        "volume-up" => Some("KEYCODE_VOLUME_UP"),
+        "volume-down" => Some("KEYCODE_VOLUME_DOWN"),
+        "wake" => Some("KEYCODE_WAKEUP"),
+        "play-pause" => Some("KEYCODE_MEDIA_PLAY_PAUSE"),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+pub fn phone_control(app: AppHandle, serial: String, action: String) -> Result<String, String> {
+    let key = control_key(&action).ok_or("unsupported phone control")?;
+    if serial.trim().is_empty() {
+        return Err("select a device first".into());
+    }
+    let (out, err, ok) = run(
+        &tool(&app, "adb"),
+        &["-s", &serial, "shell", "input", "keyevent", key],
+    )?;
+    if ok {
+        Ok(format!("Sent {action}"))
+    } else {
+        Err(if err.is_empty() { out } else { err })
+    }
 }

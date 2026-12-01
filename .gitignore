@@ -1,5 +1,6 @@
 # Rust build output
 src-tauri/target/
+src-tauri/target-verify/
 
 # adb and scrcpy binaries. CI fetches them from the Python repo, and locally
 # they are linked in from the neighbouring checkout.

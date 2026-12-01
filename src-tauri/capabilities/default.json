@@ -2,7 +2,10 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Permissions the Mirror-Rust window needs",
-  "windows": ["main"],
+  "windows": [
+    "main",
+    "mirror-controls"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging",
@@ -10,6 +13,7 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-close",
     "opener:allow-open-path",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "core:window:allow-unminimize"
   ]
 }

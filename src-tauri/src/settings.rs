@@ -11,6 +11,8 @@ pub struct Settings {
     pub theme: String,
     pub accent: String,
     pub auto_connect: bool,
+    pub last_device: String,
+    pub resume_mirroring: bool,
 }
 
 impl Default for Settings {
@@ -23,6 +25,8 @@ impl Default for Settings {
             theme: "dark".into(),
             accent: "pink".into(),
             auto_connect: false,
+            last_device: String::new(),
+            resume_mirroring: true,
         }
     }
 }

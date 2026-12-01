@@ -41,6 +41,13 @@ pub fn tool(app: &AppHandle, name: &str) -> PathBuf {
         }
     }
 
+    let local_resource = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join(&exe_name);
+    if local_resource.exists() {
+        return local_resource;
+    }
+
     let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
