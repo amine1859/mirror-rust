@@ -143,10 +143,76 @@ async function loadWatchApps() {
 function startWatch(packageName = null) {
   const phoneScreenOff = el('watch-screen-off').checked;
   show('home');
-  void start(true, state.selected, packageName, phoneScreenOff);
+  void start(true, state.selected, packageName, phoneScreenOff, !packageName);
 }
 
-async function start(watch = false, device = state.selected, packageName = null, phoneScreenOff = false) {
+function requestPhoneUnlock(device, failure = '') {
+  const dialog = el('phone-unlock');
+  const form = el('phone-unlock-form');
+  const pin = el('phone-pin');
+  const status = el('phone-unlock-status');
+  const submit = el('submit-phone-pin');
+  const fallback = el('unlock-on-phone');
+  el('phone-pin-fields').hidden = !!failure;
+  pin.disabled = !!failure;
+  pin.value = '';
+  el('remember-phone-pin').checked = false;
+  submit.hidden = !!failure;
+  submit.disabled = false;
+  fallback.disabled = false;
+  status.textContent = failure;
+  dialog.returnValue = 'cancel';
+  return new Promise((resolve) => {
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const value = pin.value;
+      pin.value = '';
+      pin.disabled = true;
+      submit.disabled = true;
+      fallback.disabled = true;
+      status.textContent = 'Unlocking…';
+      try {
+        await call('submit_phone_pin', {
+          serial: device.serial,
+          pin: value,
+          remember: el('remember-phone-pin').checked,
+        });
+        dialog.close('continue');
+      } catch (error) {
+        status.textContent = error.message;
+        fallback.disabled = false;
+      }
+    };
+    fallback.onclick = () => dialog.close('continue');
+    dialog.oncancel = (event) => {
+      if (fallback.disabled) event.preventDefault();
+    };
+    dialog.onclose = () => {
+      pin.value = '';
+      resolve(dialog.returnValue === 'continue');
+    };
+    dialog.showModal();
+  });
+}
+
+async function unlockForMirror(device) {
+  let locked;
+  try {
+    locked = await call('check_phone_lock', { serial: device.serial });
+  } catch (error) {
+    log(error.message);
+  }
+  if (locked !== true) return true;
+  message('Checking the phone’s PIN screen…');
+  try {
+    const result = await call('prepare_phone_unlock', { serial: device.serial });
+    return result === 'ready' || await requestPhoneUnlock(device);
+  } catch (error) {
+    return requestPhoneUnlock(device, error.message);
+  }
+}
+
+async function start(watch = false, device = state.selected, packageName = null, phoneScreenOff = false, offerUnlock = false) {
   if (!device || state.active || state.starting) return;
   cancelReconnect();
   state.starting = true;
@@ -154,6 +220,10 @@ async function start(watch = false, device = state.selected, packageName = null,
   try {
     message('Connecting to your phone…');
     await connectForMirror(device);
+    if (offerUnlock && !(await unlockForMirror(device))) {
+      message('Your phone is ready to connect.');
+      return;
+    }
     state.settings.last_device = device.serial;
     await save();
     await call(watch ? 'start_watch' : 'start_mirror', watch
@@ -182,6 +252,16 @@ async function reconnect(serial, watch = false, packageName = null, phoneScreenO
     const phone = devices.find((device) => device.serial === serial);
     if (phone?.state === 'device') {
       await selectDevice(phone, false);
+      if (!packageName) {
+        let locked;
+        try { locked = await call('check_phone_lock', { serial }); } catch (error) { log(error.message); }
+        if (generation !== reconnectGeneration || state.active) return;
+        if (locked === true) {
+          cancelReconnect();
+          message('Your phone is locked. Choose Start Mirroring to unlock.');
+          return;
+        }
+      }
       if (generation !== reconnectGeneration || state.active) return;
       await start(watch, phone, packageName, phoneScreenOff);
       return;
@@ -255,7 +335,7 @@ function wire() {
   el('help-open').addEventListener('click', () => show('setup')); el('settings-open').addEventListener('click', () => show('settings')); el('choose-device').addEventListener('click', () => { renderDeviceList(); show('devices'); });
   document.querySelectorAll('[data-back]').forEach((button) => button.addEventListener('click', () => show('home')));
   el('refresh').addEventListener('click', () => discover()); el('usb-refresh').addEventListener('click', async () => { await discover(); show('home'); }); el('list-refresh').addEventListener('click', () => discover());
-  el('start').addEventListener('click', () => start(false)); el('watch').addEventListener('click', openWatch); el('stop').addEventListener('click', stop);
+  el('start').addEventListener('click', () => start(false, state.selected, null, false, true)); el('watch').addEventListener('click', openWatch); el('stop').addEventListener('click', stop);
   el('watch-phone').addEventListener('click', () => startWatch());
   el('watch-open-apps').addEventListener('click', loadWatchApps);
   el('watch-retry').addEventListener('click', loadWatchApps);
@@ -274,6 +354,22 @@ function wire() {
         : locked ? 'Android lock screen is showing.' : 'Android lock screen is clear.';
     } catch (error) {
       result.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+  el('forget-phone-pin').addEventListener('click', async () => {
+    const button = el('forget-phone-pin');
+    const status = el('saved-pin-status');
+    const device = state.selected;
+    if (!device) { status.textContent = 'Find and authorize your phone first.'; return; }
+    button.disabled = true;
+    try {
+      await connectForMirror(device);
+      await call('forget_phone_pin', { serial: device.serial });
+      status.textContent = 'Saved PIN cleared for this phone.';
+    } catch (error) {
+      status.textContent = error.message;
     } finally {
       button.disabled = false;
     }

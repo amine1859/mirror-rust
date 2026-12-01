@@ -2118,11 +2118,12 @@ dependencies = [
 
 [[package]]
 name = "mirror-rust"
-version = "1.1.0-beta.4"
+version = "1.1.0-beta.5"
 dependencies = [
  "base64 0.22.1",
  "png 0.17.16",
  "qrcode",
+ "quick-xml",
  "serde",
  "serde_json",
  "tauri",
@@ -2132,6 +2133,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

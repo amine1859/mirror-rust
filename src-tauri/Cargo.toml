@@ -1,6 +1,6 @@
 [package]
 name = "mirror-rust"
-version = "1.1.0-beta.4"
+version = "1.1.0-beta.5"
 description = "Android screen mirroring and control, powered by scrcpy"
 authors = ["Rfan"]
 edition = "2021"
@@ -24,6 +24,8 @@ png = "0.17"
 base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
+quick-xml = "0.42"
 tauri-plugin-updater = { version = "2.14", default-features = false, features = ["native-tls", "system-proxy"] }
 tokio = { version = "1", features = ["time"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Credentials", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+zeroize = "1"

@@ -2,6 +2,8 @@ pub mod actions;
 pub mod devices;
 #[cfg(windows)]
 mod mirror_window;
+#[cfg(windows)]
+mod phone_unlock;
 pub mod scrcpy;
 mod settings;
 mod tools;
@@ -35,6 +37,12 @@ pub fn run() {
             devices::discover_devices,
             devices::list_devices,
             devices::check_phone_lock,
+            #[cfg(windows)]
+            phone_unlock::prepare_phone_unlock,
+            #[cfg(windows)]
+            phone_unlock::submit_phone_pin,
+            #[cfg(windows)]
+            phone_unlock::forget_phone_pin,
             devices::connect_device,
             devices::pair_device,
             devices::disconnect_device,

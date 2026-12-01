@@ -22,7 +22,7 @@ pub fn model_from_info(info: &str) -> String {
     String::new()
 }
 
-fn keyguard_showing(policy: &str) -> Option<bool> {
+pub(crate) fn keyguard_showing(policy: &str) -> Option<bool> {
     let mut delegate_indent = None;
     let mut legacy = None;
     for line in policy.lines().filter(|line| !line.trim().is_empty()) {
