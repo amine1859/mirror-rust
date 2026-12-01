@@ -199,7 +199,7 @@ function requestPhoneUnlock(device, failure = '') {
       retry.textContent = 'Checking…';
       status.textContent = 'Checking the phone’s PIN screen…';
       try {
-        const result = await call('prepare_phone_unlock', { serial: device.serial, inspectOnly: true });
+        const result = await call('prepare_phone_unlock', { serial: device.serial, keypadVisible: true });
         if (result === 'ready') {
           dialog.close('continue');
           return;

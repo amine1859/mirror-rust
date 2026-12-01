@@ -157,9 +157,29 @@ impl Phone {
     }
 
     fn prepare_prompt(&self) -> Result<(), String> {
-        self.shell(&["input", "keyevent", "KEYCODE_WAKEUP"])?;
+        if self.screen_awake() != Some(true) {
+            self.shell(&["input", "keyevent", "KEYCODE_WAKEUP"])?;
+            std::thread::sleep(Duration::from_millis(500));
+            if self.screen_awake() == Some(false) {
+                // Some devices ignore WAKEUP. Use POWER only when the device reports it is still asleep.
+                self.shell(&["input", "keyevent", "KEYCODE_POWER"])?;
+                std::thread::sleep(Duration::from_millis(500));
+                if self.screen_awake() == Some(false) {
+                    return Err(
+                        "Android still reports the phone screen is off. Wake the phone and retry."
+                            .into(),
+                    );
+                }
+            }
+        }
         self.shell(&["wm", "dismiss-keyguard"])?;
         Ok(())
+    }
+
+    fn screen_awake(&self) -> Option<bool> {
+        self.shell(&["dumpsys", "power"])
+            .ok()
+            .and_then(|output| android_screen_awake(&output))
     }
 
     fn confirm_pin_target(&self) -> Result<bool, String> {
@@ -230,6 +250,22 @@ fn transport_for<'a>(devices: &'a str, serial: &str) -> Option<&'a str> {
 
 fn valid_pin(pin: &[u8]) -> bool {
     (4..=16).contains(&pin.len()) && pin.iter().all(u8::is_ascii_digit)
+}
+
+fn android_screen_awake(power: &str) -> Option<bool> {
+    let mut wakefulness = None;
+    for line in power.lines().map(str::trim) {
+        match line {
+            "Display Power: state=ON" => return Some(true),
+            "Display Power: state=OFF"
+            | "Display Power: state=DOZE"
+            | "Display Power: state=DOZE_SUSPEND" => return Some(false),
+            "mWakefulness=Awake" => wakefulness = Some(true),
+            "mWakefulness=Asleep" | "mWakefulness=Dozing" => wakefulness = Some(false),
+            _ => {}
+        }
+    }
+    wakefulness
 }
 
 /// Returns whether a confirmed empty System UI PIN prompt has a submit button.
@@ -362,30 +398,30 @@ pub async fn prepare_phone_unlock(
     app: AppHandle,
     window: WebviewWindow,
     serial: String,
-    inspect_only: Option<bool>,
+    keypad_visible: Option<bool>,
 ) -> Result<UnlockState, String> {
     with_phone_unlock(app, window, serial, move |phone| {
-        let inspect_only = inspect_only.unwrap_or(false);
+        let keypad_visible = keypad_visible.unwrap_or(false);
         match phone.keyguard()? {
             Some(false) => return Ok(UnlockState::Ready),
             Some(true) => {}
             None => return Err(LOCK_STATE_UNAVAILABLE.into()),
         }
-        if !inspect_only {
+        if !keypad_visible {
             phone.prepare_prompt()?;
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_millis(600));
             if phone.keyguard()? == Some(false) {
                 return Ok(UnlockState::Ready);
             }
         }
-        phone.pin_prompt()?.ok_or(MANUAL_UNLOCK)?;
-        if inspect_only {
-            return Ok(UnlockState::PinRequired);
+        let pin = read_pin(&phone.credential)?;
+        if phone.shell(&["am", "get-current-user"])? != phone.user {
+            return Err(MANUAL_UNLOCK.into());
         }
-        let Some(pin) = read_pin(&phone.credential)? else {
+        let confirm = phone.pin_prompt()?.ok_or(MANUAL_UNLOCK)?;
+        let Some(pin) = pin else {
             return Ok(UnlockState::PinRequired);
         };
-        let confirm = phone.confirm_pin_target()?;
         if let Err(error) = phone.enter_pin(&pin, confirm) {
             // Disable automatic resubmission after an unsuccessful attempt.
             delete_pin(&phone.credential)?;
@@ -447,7 +483,21 @@ pub async fn forget_phone_pin(
 
 #[cfg(test)]
 mod tests {
-    use super::{android_pin_prompt, transport_for, valid_pin};
+    use super::{android_pin_prompt, android_screen_awake, transport_for, valid_pin};
+
+    #[test]
+    fn display_state_takes_precedence_over_wakefulness() {
+        assert_eq!(
+            android_screen_awake("mWakefulness=Awake\n Display Power: state=OFF"),
+            Some(false)
+        );
+        assert_eq!(
+            android_screen_awake("mWakefulness=Asleep\n Display Power: state=ON"),
+            Some(true)
+        );
+        assert_eq!(android_screen_awake("mWakefulness=Dozing"), Some(false));
+        assert_eq!(android_screen_awake("Permission Denial"), None);
+    }
 
     const PIN_NODE: &str = "<node package=\"com.android.systemui\" resource-id=\"com.android.systemui:id/pinEntry\" enabled=\"true\" focused=\"true\" password=\"true\" text=\"\"/>";
 
