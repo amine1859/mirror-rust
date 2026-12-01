@@ -14,12 +14,12 @@ use windows_sys::Win32::Security::Credentials::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::devices::keyguard_showing;
+use crate::devices::android_lock_state;
 use crate::tools::{command, run, tool};
 
 static UNLOCK: Mutex<()> = Mutex::new(());
 const MANUAL_UNLOCK: &str =
-    "Continuum couldn’t identify an empty Android PIN prompt. Unlock on the phone.";
+    "Show the empty PIN keypad on your phone, then check again. You can also unlock on your phone.";
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,17 +91,20 @@ impl Phone {
     }
 
     fn keyguard(&self) -> Result<Option<bool>, String> {
-        Ok(keyguard_showing(
-            &self.shell(&["dumpsys", "window", "policy"])?,
-        ))
+        android_lock_state(|args| self.shell(args))
     }
 
     fn pin_prompt(&self) -> Result<Option<bool>, String> {
         if self.keyguard()? != Some(true) {
             return Ok(None);
         }
-        let dump = self.shell(&["uiautomator", "dump", "/dev/stdout"])?;
-        Ok(android_pin_prompt(&dump))
+        let dump = self.shell(&["uiautomator", "dump", "/proc/self/fd/1"]);
+        match dump {
+            Ok(dump) if dump.contains("</hierarchy>") => Ok(android_pin_prompt(&dump)),
+            _ => self
+                .shell(&["-tt", "uiautomator", "dump", "/dev/tty"])
+                .map(|dump| android_pin_prompt(&dump)),
+        }
     }
 
     fn prepare_prompt(&self) -> Result<(), String> {
@@ -114,7 +117,15 @@ impl Phone {
         if self.shell(&["am", "get-current-user"])? != self.user {
             return Err(MANUAL_UNLOCK.into());
         }
-        let confirm = self.pin_prompt()?.ok_or(MANUAL_UNLOCK)?;
+        let confirm = if let Some(confirm) = self.pin_prompt()? {
+            confirm
+        } else if self.keyguard()? == Some(true) {
+            self.prepare_prompt()?;
+            std::thread::sleep(Duration::from_millis(300));
+            self.pin_prompt()?.ok_or(MANUAL_UNLOCK)?
+        } else {
+            return Err(MANUAL_UNLOCK.into());
+        };
         // Send input to this ADB transport. The PIN stays out of Windows process arguments and logs.
         let mut child = command(&self.adb)
             .args(["-t", self.transport.as_str(), "shell", "-T", "sh"])
@@ -169,12 +180,14 @@ fn valid_pin(pin: &[u8]) -> bool {
     (4..=16).contains(&pin.len()) && pin.iter().all(u8::is_ascii_digit)
 }
 
-/// Returns whether an empty, focused System UI PIN prompt has a submit button.
+/// Returns whether a confirmed empty System UI PIN prompt has a submit button.
 fn android_pin_prompt(output: &str) -> Option<bool> {
     let start = output.find("<hierarchy")?;
     let end = output.find("</hierarchy>")? + "</hierarchy>".len();
     let mut reader = Reader::from_str(output.get(start..end)?);
     let mut entry = false;
+    let mut keypad_entry = false;
+    let mut keypad = false;
     let mut confirm = false;
     loop {
         match reader.read_event().ok()? {
@@ -185,11 +198,16 @@ fn android_pin_prompt(output: &str) -> Option<bool> {
                 let mut password = false;
                 let mut empty = false;
                 let mut resource = None;
+                let mut password_view = false;
                 for attribute in node.attributes() {
                     let attribute = attribute.ok()?;
                     match attribute.key.as_ref() {
                         "package" => system_ui = attribute.value.as_ref() == "com.android.systemui",
                         "resource-id" => resource = Some(attribute.value),
+                        "class" => {
+                            password_view =
+                                attribute.value.as_ref() == "com.android.keyguard.PasswordTextView"
+                        }
                         "enabled" => enabled = attribute.value.as_ref() == "true",
                         "focused" => focused = attribute.value.as_ref() == "true",
                         "password" => password = attribute.value.as_ref() == "true",
@@ -198,14 +216,18 @@ fn android_pin_prompt(output: &str) -> Option<bool> {
                     }
                 }
                 if system_ui && enabled {
-                    entry |= resource.as_deref() == Some("com.android.systemui:id/pinEntry")
-                        && focused
-                        && password
-                        && empty;
-                    confirm |= resource.as_deref() == Some("com.android.systemui:id/key_enter");
+                    match resource.as_deref() {
+                        Some("com.android.systemui:id/pinEntry") if empty => {
+                            entry |= focused && password;
+                            keypad_entry |= password_view;
+                        }
+                        Some("com.android.systemui:id/keyguard_pin_view") => keypad = true,
+                        Some("com.android.systemui:id/key_enter") => confirm = true,
+                        _ => {}
+                    }
                 }
             }
-            Event::Eof => return entry.then_some(confirm),
+            Event::Eof => return (entry || (keypad && keypad_entry)).then_some(confirm),
             _ => {}
         }
     }
@@ -383,6 +405,27 @@ mod tests {
         assert_eq!(
             android_pin_prompt(&dump(
                 &PIN_NODE.replace("focused=\"true\"", "focused=\"false\"")
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn verifies_the_system_pin_keypad_when_the_text_view_has_no_accessibility_focus() {
+        let keypad = "<node package=\"com.android.systemui\" resource-id=\"com.android.systemui:id/keyguard_pin_view\" enabled=\"true\"/>";
+        let field = "<node package=\"com.android.systemui\" resource-id=\"com.android.systemui:id/pinEntry\" class=\"com.android.keyguard.PasswordTextView\" enabled=\"true\" focused=\"false\" password=\"false\" text=\"\"/>";
+        assert_eq!(
+            android_pin_prompt(&format!("<hierarchy>{keypad}{field}</hierarchy>")),
+            Some(false)
+        );
+        assert_eq!(
+            android_pin_prompt(&format!("<hierarchy>{field}</hierarchy>")),
+            None
+        );
+        assert_eq!(
+            android_pin_prompt(&format!(
+                "<hierarchy>{keypad}{}</hierarchy>",
+                field.replace("text=\"\"", "text=\"•\"")
             )),
             None
         );

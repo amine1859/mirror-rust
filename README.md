@@ -14,6 +14,7 @@ This is the Rust rewrite. The original Python implementation lives in [Rfannn/mi
 - Watch on Monitor keeps the stream active during phone inactivity. **Turn off phone screen while watching** blanks the phone panel while the session stays active.
 - **Settings → Connection details → Check phone lock screen** reports whether Android is showing its lock screen.
 - When Continuum recognizes an Android PIN screen, **Start Mirroring** and **Watch on Monitor → Mirror Phone** can offer **Unlock from PC**. Select **Remember on this personal PC** to save the verified PIN for the phone in Windows Credential Manager. **Settings → Forget saved PIN** removes it.
+- If the unlock prompt needs another check, show the empty Android PIN keypad and choose **Unlock from PC → Check PIN screen again**.
 - Offers a glass control strip for navigation, volume, screenshots, quality and proportional scaling.
 - Checks the GitHub beta channel for signed updates on launch and hourly, then installs them when the mirror is idle.
 

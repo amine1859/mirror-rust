@@ -9,6 +9,7 @@
         <div class="device-card" id="device-card" hidden><div class="device-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="6.7" y="2.7" width="10.6" height="18.6" rx="2.4"/><path d="M10 5h4M10 19h4"/></svg></div><div class="device-copy"><strong id="device-name">Phone</strong><span id="device-status">Ready to connect</span></div><button class="text-button" id="choose-device" hidden>Change</button><span class="status-dot" id="status-dot"></span></div>
         <p class="message" id="message" role="status" aria-live="polite">Looking for your phone…</p>
         <div class="button-stack"><button class="primary" id="start" disabled>Start Mirroring</button><button class="secondary" id="watch" disabled>Watch on Monitor</button><button class="secondary" id="send-files" hidden>Send Files</button><button class="secondary" id="stop" hidden>Stop Mirroring</button></div>
+        <button class="link" id="unlock-from-pc" hidden>Unlock from PC</button>
         <div class="footer-links"><button class="link" id="help-open">How to connect</button><span>·</span><button class="link" id="settings-open">Settings</button><span>·</span><button class="link" id="refresh">Find devices</button></div>
       </div>
     </section>
@@ -47,6 +48,7 @@
       <p class="sub-message" id="phone-unlock-status" role="status"></p>
       <div class="unlock-actions">
         <button type="button" class="secondary" id="unlock-on-phone">Continue and unlock on phone</button>
+        <button type="button" class="primary" id="retry-phone-pin" hidden>Check PIN screen again</button>
         <button type="submit" class="primary" id="submit-phone-pin">Unlock</button>
       </div>
     </form>

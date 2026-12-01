@@ -25,6 +25,8 @@ function render() {
   el('watch').disabled = !ready || state.active || state.starting;
   el('start').hidden = state.active;
   el('watch').hidden = state.active;
+  el('unlock-from-pc').hidden = !ready || state.active;
+  el('unlock-from-pc').disabled = state.starting;
   el('stop').hidden = !state.active && !state.reconnecting;
   el('stop').textContent = state.reconnecting ? 'Cancel reconnect' : 'Stop Mirroring';
   el('send-files').hidden = state.active || device?.source !== 'adb' || !ready;
@@ -153,14 +155,20 @@ function requestPhoneUnlock(device, failure = '') {
   const status = el('phone-unlock-status');
   const submit = el('submit-phone-pin');
   const fallback = el('unlock-on-phone');
-  el('phone-pin-fields').hidden = !!failure;
-  pin.disabled = !!failure;
+  const retry = el('retry-phone-pin');
   pin.value = '';
   el('remember-phone-pin').checked = false;
-  submit.hidden = !!failure;
-  submit.disabled = false;
   fallback.disabled = false;
-  status.textContent = failure;
+  const showResult = (message) => {
+    el('phone-pin-fields').hidden = !!message;
+    pin.disabled = !!message;
+    submit.hidden = !!message;
+    submit.disabled = false;
+    retry.hidden = !message;
+    retry.disabled = false;
+    status.textContent = message;
+  };
+  showResult(failure);
   dialog.returnValue = 'cancel';
   return new Promise((resolve) => {
     form.onsubmit = async (event) => {
@@ -179,7 +187,25 @@ function requestPhoneUnlock(device, failure = '') {
         });
         dialog.close('continue');
       } catch (error) {
-        status.textContent = error.message;
+        showResult(error.message);
+        fallback.disabled = false;
+      }
+    };
+    retry.onclick = async () => {
+      retry.disabled = true;
+      fallback.disabled = true;
+      status.textContent = 'Checking the phone’s PIN screen…';
+      try {
+        const result = await call('prepare_phone_unlock', { serial: device.serial });
+        if (result === 'ready') {
+          dialog.close('continue');
+          return;
+        }
+        showResult('');
+        pin.focus();
+      } catch (error) {
+        showResult(error.message);
+      } finally {
         fallback.disabled = false;
       }
     };
@@ -195,14 +221,16 @@ function requestPhoneUnlock(device, failure = '') {
   });
 }
 
-async function unlockForMirror(device) {
+async function unlockForMirror(device, explicit = false) {
   let locked;
-  try {
-    locked = await call('check_phone_lock', { serial: device.serial });
-  } catch (error) {
-    log(error.message);
+  if (!explicit) {
+    try {
+      locked = await call('check_phone_lock', { serial: device.serial });
+    } catch (error) {
+      log(error.message);
+    }
   }
-  if (locked !== true) return true;
+  if (locked === false) return true;
   message('Checking the phone’s PIN screen…');
   try {
     const result = await call('prepare_phone_unlock', { serial: device.serial });
@@ -220,7 +248,7 @@ async function start(watch = false, device = state.selected, packageName = null,
   try {
     message('Connecting to your phone…');
     await connectForMirror(device);
-    if (offerUnlock && !(await unlockForMirror(device))) {
+    if (offerUnlock && !(await unlockForMirror(device, offerUnlock === 'explicit'))) {
       message('Your phone is ready to connect.');
       return;
     }
@@ -336,6 +364,7 @@ function wire() {
   document.querySelectorAll('[data-back]').forEach((button) => button.addEventListener('click', () => show('home')));
   el('refresh').addEventListener('click', () => discover()); el('usb-refresh').addEventListener('click', async () => { await discover(); show('home'); }); el('list-refresh').addEventListener('click', () => discover());
   el('start').addEventListener('click', () => start(false, state.selected, null, false, true)); el('watch').addEventListener('click', openWatch); el('stop').addEventListener('click', stop);
+  el('unlock-from-pc').addEventListener('click', () => start(false, state.selected, null, false, 'explicit'));
   el('watch-phone').addEventListener('click', () => startWatch());
   el('watch-open-apps').addEventListener('click', loadWatchApps);
   el('watch-retry').addEventListener('click', loadWatchApps);

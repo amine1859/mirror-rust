@@ -19,3 +19,4 @@
 #phone-unlock-status:empty { display: none; }
 .unlock-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .unlock-actions button { padding: 0 12px; }
+#unlock-from-pc { margin-top: 9px; }

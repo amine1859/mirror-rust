@@ -22,7 +22,7 @@ pub fn model_from_info(info: &str) -> String {
     String::new()
 }
 
-pub(crate) fn keyguard_showing(policy: &str) -> Option<bool> {
+fn keyguard_showing(policy: &str) -> Option<bool> {
     let mut delegate_indent = None;
     let mut legacy = None;
     for line in policy.lines().filter(|line| !line.trim().is_empty()) {
@@ -44,20 +44,47 @@ pub(crate) fn keyguard_showing(policy: &str) -> Option<bool> {
     legacy
 }
 
+fn current_user_locked(trust: &str) -> Option<bool> {
+    let current = trust
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("User \"") && line.contains(" (current):"))?;
+    let (_, state) = current.split_once(" (current):")?;
+    let value = state
+        .split(',')
+        .find_map(|field| field.trim().strip_prefix("deviceLocked="))?;
+    match value {
+        "1" | "true" => Some(true),
+        "0" | "false" => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn android_lock_state(
+    mut shell: impl FnMut(&[&str]) -> Result<String, String>,
+) -> Result<Option<bool>, String> {
+    if let Ok(trust) = shell(&["dumpsys", "trust"]) {
+        if let Some(locked) = current_user_locked(&trust) {
+            return Ok(Some(locked));
+        }
+    }
+    shell(&["dumpsys", "window", "policy"]).map(|policy| keyguard_showing(&policy))
+}
+
 #[tauri::command]
 pub async fn check_phone_lock(app: AppHandle, serial: String) -> Result<Option<bool>, String> {
     if serial.is_empty() {
         return Err("Choose an authorized phone first.".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let (policy, _, ok) = run(
-            &tool(&app, "adb"),
-            &["-s", &serial, "shell", "dumpsys", "window", "policy"],
-        )?;
-        if !ok {
-            return Err("Couldn’t read the lock screen. Check the phone connection.".into());
-        }
-        Ok(keyguard_showing(&policy))
+        let adb = tool(&app, "adb");
+        android_lock_state(|args| {
+            let mut command = vec!["-s", &serial, "shell"];
+            command.extend_from_slice(args);
+            let (out, _, ok) = run(&adb, &command)?;
+            ok.then_some(out)
+                .ok_or_else(|| "Couldn’t read the lock screen. Check the phone connection.".into())
+        })
     })
     .await
     .map_err(|error| error.to_string())?
@@ -65,7 +92,30 @@ pub async fn check_phone_lock(app: AppHandle, serial: String) -> Result<Option<b
 
 #[cfg(test)]
 mod lock_tests {
-    use super::keyguard_showing;
+    use super::{android_lock_state, current_user_locked, keyguard_showing};
+
+    #[test]
+    fn prefers_android_trust_state_for_the_current_user() {
+        let trust = " User \"Work\" (id=10, flags=0x20): deviceLocked=1\n User \"Owner\" (id=0, flags=0x13) (current): trustState=UNTRUSTED, deviceLocked=0, strongAuthRequired=0x0";
+        assert_eq!(current_user_locked(trust), Some(false));
+        assert_eq!(
+            current_user_locked(&trust.replace("deviceLocked=0", "deviceLocked=1")),
+            Some(true)
+        );
+        assert_eq!(
+            current_user_locked(" User \"Work\" (id=10): deviceLocked=1"),
+            None
+        );
+        assert_eq!(
+            android_lock_state(|args| Ok(if args == ["dumpsys", "trust"] {
+                String::new()
+            } else {
+                "  mShowingLockscreen=true".into()
+            }))
+            .unwrap(),
+            Some(true)
+        );
+    }
 
     #[test]
     fn reads_keyguard_state_without_confusing_other_windows() {
