@@ -38,6 +38,9 @@
   },
   "bundle": {
     "active": true,
+    "windows": {
+      "nsis": { "installerHooks": "windows/installer-hooks.nsh" }
+    },
     "targets": [
       "nsis"
     ],

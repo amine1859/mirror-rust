@@ -44,7 +44,20 @@
 </form><div class="section-title">GOOD TO KNOW</div><div class="detail-card"><p>Some apps and the Android PIN screen prevent screen capture. Unlock your phone on the device if that screen appears black.</p><p>In the mirror window, press <kbd>F11</kbd> to switch fullscreen. Video retains its original proportions.</p><p>In the mirror window, use <kbd>Left Alt</kbd> + <kbd>C</kbd> to copy selected phone text to Windows, or <kbd>Left Alt</kbd> + <kbd>V</kbd> to paste from Windows into the phone.</p></div><div class="section-title">TROUBLESHOOTING</div><details class="detail-card"><summary>Connection details</summary><button class="inline-button" id="check-lock">Check phone lock screen</button><p class="sub-message" id="lock-check-status" role="status"></p><pre id="activity" aria-live="polite"></pre></details></section>
     <section id="devices" class="screen sub-screen" hidden aria-labelledby="devices-title"><div class="sub-head"><button class="back" data-back aria-label="Back">‹</button><h2 id="devices-title">Choose a phone</h2></div><p class="sub-intro">Select the device you want to mirror.</p><div id="device-list" class="device-list"></div><button class="secondary device-refresh" id="list-refresh">Find devices again</button></section>
   </main>
-  <dialog id="phone-unlock" aria-labelledby="phone-unlock-title">
+  <dialog id="pair-phone-unlock" class="phone-dialog" aria-labelledby="pair-phone-unlock-title">
+    <form id="pair-phone-unlock-form" class="detail-card">
+      <h2 id="pair-phone-unlock-title">Unlock from this PC</h2>
+      <p class="small">Save your Android lock-screen PIN to Windows Credential Manager to unlock this phone when you start mirroring.</p>
+      <label for="pair-phone-pin">Android lock-screen PIN</label>
+      <input id="pair-phone-pin" type="password" inputmode="numeric" autocomplete="off" minlength="4" maxlength="16" pattern="[0-9]{4,16}" required>
+      <p class="sub-message" id="pair-phone-unlock-status" role="status"></p>
+      <div class="unlock-actions">
+        <button type="button" class="secondary" id="skip-pair-phone-pin">Skip</button>
+        <button type="submit" class="primary" id="save-pair-phone-pin">Save PIN</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="phone-unlock" class="phone-dialog" aria-labelledby="phone-unlock-title">
     <form id="phone-unlock-form" class="detail-card">
       <h2 id="phone-unlock-title">Unlock from PC</h2>
       <div id="phone-pin-fields">

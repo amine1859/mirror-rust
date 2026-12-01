@@ -11,12 +11,12 @@
 .watch-app-list .device-item { gap: 12px; }
 .watch-app-list strong { overflow-wrap: anywhere; }
 #watch-status:empty { display: none; }
-#phone-unlock { width: min(400px, calc(100% - 32px)); border: 0; border-radius: 14px; padding: 0; background: transparent; box-shadow: 0 16px 45px #25364545; }
-#phone-unlock::backdrop { background: #21334042; }
-#phone-unlock .detail-card { padding: 20px; background: #f8fbfc; }
-#phone-unlock h2 { margin: 0 0 10px; font-size: 18px; color: #212c35; }
+.phone-dialog { width: min(400px, calc(100% - 32px)); border: 0; border-radius: 14px; padding: 0; background: transparent; box-shadow: 0 16px 45px #25364545; }
+.phone-dialog::backdrop { background: #21334042; }
+.phone-dialog .detail-card { padding: 20px; background: #f8fbfc; }
+.phone-dialog h2 { margin: 0 0 10px; font-size: 18px; color: #212c35; }
 #phone-unlock .toggle-setting { margin-top: 14px; }
-#phone-unlock-status:empty { display: none; }
+.phone-dialog .sub-message:empty { display: none; }
 .unlock-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
 .unlock-actions button { padding: 0 12px; }
 #unlock-from-pc { margin-top: 9px; }

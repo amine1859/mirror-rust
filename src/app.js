@@ -212,13 +212,13 @@ function requestPhoneUnlock(device, failure = '') {
         fallback.disabled = false;
       }
     };
-    fallback.onclick = () => dialog.close('continue');
+    fallback.onclick = () => dialog.close('manual');
     dialog.oncancel = (event) => {
       if (fallback.disabled) event.preventDefault();
     };
     dialog.onclose = () => {
       pin.value = '';
-      resolve(dialog.returnValue === 'continue');
+      resolve(dialog.returnValue);
     };
     dialog.showModal();
   });
@@ -233,11 +233,11 @@ async function unlockForMirror(device, explicit = false) {
       log(error.message);
     }
   }
-  if (locked === false) return true;
+  if (locked === false) return 'continue';
   message('Opening the phone’s PIN keypad…');
   try {
     const result = await call('prepare_phone_unlock', { serial: device.serial });
-    return result === 'ready' || await requestPhoneUnlock(device);
+    return result === 'ready' ? 'continue' : await requestPhoneUnlock(device);
   } catch (error) {
     return requestPhoneUnlock(device, error.message);
   }
@@ -251,15 +251,17 @@ async function start(watch = false, device = state.selected, packageName = null,
   try {
     message('Connecting to your phone…');
     await connectForMirror(device);
-    if (offerUnlock && !(await unlockForMirror(device, offerUnlock === 'explicit'))) {
+    const unlock = offerUnlock ? await unlockForMirror(device, offerUnlock === 'explicit') : 'continue';
+    if (unlock !== 'continue' && unlock !== 'manual') {
       message('Your phone is ready to connect.');
       return;
     }
     state.settings.last_device = device.serial;
     await save();
+    const turnOffDisplay = unlock === 'continue' && (!watch || phoneScreenOff);
     await call(watch ? 'start_watch' : 'start_mirror', watch
-      ? { serial: device.serial, actualSize: false, package: packageName, phoneScreenOff }
-      : { serial: device.serial, preset: state.settings.quality });
+      ? { serial: device.serial, actualSize: false, package: packageName, phoneScreenOff: turnOffDisplay }
+      : { serial: device.serial, preset: state.settings.quality, phoneScreenOff: turnOffDisplay });
   } catch (error) {
     message(error.message, true);
     log(error.message);
@@ -318,21 +320,88 @@ async function stop() {
 }
 
 function fields() { return { ip: el('ip').value.trim(), port: el('port').value.trim(), pairPort: el('pair-port').value.trim(), code: el('pair-code').value.trim() }; }
+let pairingSetupIp = null;
+
+function offerPinSetup(device) {
+  const dialog = el('pair-phone-unlock');
+  const form = el('pair-phone-unlock-form');
+  const pin = el('pair-phone-pin');
+  const status = el('pair-phone-unlock-status');
+  const submit = el('save-pair-phone-pin');
+  const skip = el('skip-pair-phone-pin');
+  pin.value = '';
+  status.textContent = '';
+  dialog.returnValue = 'skip';
+  return new Promise((resolve) => {
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const value = pin.value;
+      pin.value = '';
+      pin.disabled = submit.disabled = skip.disabled = true;
+      status.textContent = 'Saving…';
+      try {
+        await call('save_phone_pin', { serial: device.serial, pin: value });
+        dialog.close('saved');
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        pin.disabled = submit.disabled = skip.disabled = false;
+        if (dialog.open) pin.focus();
+      }
+    };
+    skip.onclick = () => dialog.close('skip');
+    dialog.oncancel = (event) => { if (submit.disabled) event.preventDefault(); };
+    dialog.onclose = () => {
+      pin.value = '';
+      resolve(dialog.returnValue === 'saved');
+    };
+    dialog.showModal();
+  });
+}
+
 async function pair() {
   const { ip, pairPort, code } = fields();
   if (!ip || !/^\d{1,5}$/.test(pairPort) || !/^\d{6}$/.test(code) || Number(pairPort) < 1 || Number(pairPort) > 65535) { el('setup-message').textContent = 'Enter the phone IP, pairing port, and six-digit code.'; return; }
-  el('pair').disabled = true; el('setup-message').textContent = 'Pairing…';
-  try { await call('pair_device', { ip, port: pairPort, code }); el('pair-code').value = ''; state.settings.ip = ip; state.settings.pair_port = pairPort; await save(); el('setup-message').textContent = 'Paired. Enter the connection port from the main Wireless debugging screen.'; }
+  el('pair').disabled = el('connect').disabled = true;
+  el('setup-message').textContent = 'Pairing…';
+  pairingSetupIp = null;
+  try {
+    await call('pair_device', { ip, port: pairPort, code });
+    pairingSetupIp = ip;
+    el('pair-code').value = '';
+    state.settings.ip = ip;
+    state.settings.pair_port = pairPort;
+    await save();
+    el('setup-message').textContent = 'Paired. Enter the connection port from the main Wireless debugging screen to finish setup.';
+  }
   catch (error) { el('setup-message').textContent = `Couldn’t pair: ${error.message}`; log(error.message); }
-  finally { el('pair').disabled = false; }
+  finally { el('pair').disabled = el('connect').disabled = false; }
 }
 async function connect() {
   const { ip, port } = fields();
   if (!ip || !/^\d{1,5}$/.test(port) || Number(port) < 1 || Number(port) > 65535) { el('setup-message').textContent = 'Enter the phone IP and connection port.'; return; }
-  el('connect').disabled = true; el('setup-message').textContent = 'Connecting…';
-  try { await call('connect_device', { ip, port }); state.settings.ip = ip; state.settings.connect_port = port; await save(); await discover({ silent: true }); const exact = state.devices.find((d) => d.serial === `${ip}:${port}`); if (exact) await selectDevice(exact); show('home'); message(exact ? 'Your phone is ready.' : 'Connected. Find devices to select your phone.'); }
+  el('connect').disabled = el('pair').disabled = true;
+  el('setup-message').textContent = 'Connecting…';
+  try {
+    await call('connect_device', { ip, port });
+    state.settings.ip = ip;
+    state.settings.connect_port = port;
+    await save();
+    await discover({ silent: true });
+    const exact = state.devices.find((d) => d.serial === `${ip}:${Number(port)}` && d.source === 'adb' && d.state === 'device');
+    let pinSaved = false;
+    if (exact) {
+      await selectDevice(exact);
+      if (pairingSetupIp === ip) {
+        pairingSetupIp = null;
+        pinSaved = await offerPinSetup(exact);
+      }
+    }
+    show('home');
+    message(pinSaved ? 'PIN saved. Your phone is ready to mirror.' : exact ? 'Your phone is ready.' : 'Connected. Find devices to select your phone.');
+  }
   catch (error) { el('setup-message').textContent = `Couldn’t connect: ${error.message}`; log(error.message); }
-  finally { el('connect').disabled = false; }
+  finally { el('connect').disabled = el('pair').disabled = false; }
 }
 async function sendFiles() {
   const device = state.selected;

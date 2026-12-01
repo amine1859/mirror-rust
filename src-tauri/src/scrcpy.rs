@@ -207,7 +207,7 @@ fn stream_flags(preset: &str, virtual_display: bool) -> Vec<String> {
         .find(|p| p.name.eq_ignore_ascii_case(preset))
         .unwrap_or(&PRESETS[1]);
 
-    let mut args = Vec::new();
+    let mut args = vec!["--keep-active".into()];
     if !chosen.resolution.is_empty() {
         args.push("--max-size".into());
         let max_size = if virtual_display && chosen.name == "High" {
@@ -236,7 +236,6 @@ fn watch_session_flags(quality: &str, actual_size: bool, package: Option<&str>) 
     args.extend([
         "--fullscreen".into(),
         "--disable-screensaver".into(),
-        "--keep-active".into(),
         "--video-buffer=200".into(),
         "--audio-buffer=200".into(),
         if actual_size {
@@ -356,13 +355,19 @@ pub async fn list_watch_apps(app: AppHandle, serial: String) -> Result<Vec<Watch
 
 /// Start scrcpy detached. Returns immediately so the UI stays responsive.
 #[tauri::command]
-pub fn start_mirror(app: AppHandle, serial: String, preset: String) -> Result<String, String> {
+pub fn start_mirror(
+    app: AppHandle,
+    serial: String,
+    preset: String,
+    phone_screen_off: Option<bool>,
+) -> Result<String, String> {
     launch_mirror(
         app,
         serial,
         preset_flags(&preset),
         MirrorOptions {
             quality: preset,
+            phone_screen_off: phone_screen_off.unwrap_or(true),
             ..Default::default()
         },
     )
@@ -508,7 +513,7 @@ fn launch_mirror(
                                 since.get_or_insert_with(std::time::Instant::now).elapsed();
                             if elapsed >= Duration::from_secs(10) {
                                 screen_off = None;
-                                let _ = app.emit("mirror-note", "Phone display stayed on. Press Left Alt + O in the viewer when the picture is visible.");
+                                let _ = app.emit("mirror-note", "Continuum couldn’t turn off the phone display automatically. Mirroring is still running.");
                             } else if app_start_requested.load(Ordering::SeqCst)
                                 && screen_off_ready_since
                                     .get_or_insert_with(std::time::Instant::now)
@@ -740,7 +745,7 @@ pub async fn quick_mirror(app: AppHandle, preset: String) -> Result<String, Stri
         ));
     }
 
-    start_mirror(app, device.serial.clone(), preset)
+    start_mirror(app, device.serial.clone(), preset, Some(false))
 }
 
 pub fn scrcpy_available(app: &AppHandle) -> bool {
@@ -840,10 +845,10 @@ mod tests {
         assert!(!flags
             .iter()
             .any(|v| v.contains("orientation") || v == "--no-audio"));
-        assert!(!super::preset_flags("High")
+        let mirror = super::preset_flags("High");
+        assert!(mirror.iter().any(|flag| flag == "--keep-active"));
+        assert!(!mirror
             .iter()
-            .any(|flag| flag.contains("-buffer")
-                || flag == "--keep-active"
-                || flag == "--turn-screen-off"));
+            .any(|flag| flag.contains("-buffer") || flag == "--turn-screen-off"));
     }
 }
