@@ -4,6 +4,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use quick_xml::{events::Event, Reader};
 use serde::Serialize;
 use tauri::{AppHandle, WebviewWindow};
@@ -28,6 +29,14 @@ const PIN_USER_CHANGED: &str = "The active Android user changed. Start mirroring
 const PIN_USER_CHANGED_STATUS: i32 = 42;
 const ANDROID_SHELL_TIMEOUT: &str =
     "The Android unlock check timed out. Check the phone connection and try again.";
+const KEYPAD_PROBE: &[u8] = include_bytes!("../android/keypad-probe.jar");
+const RUN_KEYPAD_PROBE: &str = r#"
+dir=$(mktemp -d /data/local/tmp/continuum-keypad.XXXXXXXX) || exit 1
+trap 'rm -f "$dir/probe.jar"; rmdir "$dir"' EXIT
+trap 'exit 1' HUP INT TERM
+base64 -d > "$dir/probe.jar" && chmod 400 "$dir/probe.jar" || exit 1
+ANDROID_DATA=/data/local/tmp CLASSPATH="/system/framework/android.test.runner.jar:/system/framework/uiautomator.jar:$dir/probe.jar" timeout 3s app_process /system/bin ContinuumKeypadProbe
+"#;
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,10 +153,23 @@ impl Phone {
     }
 
     fn shell_with_timeout(&self, args: &[&str], timeout: Duration) -> Result<String, String> {
+        self.run_shell(args, timeout, None)
+    }
+
+    fn run_shell(
+        &self,
+        args: &[&str],
+        timeout: Duration,
+        input: Option<&[u8]>,
+    ) -> Result<String, String> {
         let mut child = command(&self.adb)
             .args(["-t", &self.transport, "shell"])
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -161,6 +183,17 @@ impl Phone {
             let mut result = String::new();
             let _ = send_output.send(stdout.read_to_string(&mut result).map(|_| result));
         });
+        if let Some(input) = input {
+            let written = child
+                .stdin
+                .take()
+                .is_some_and(|mut stdin| stdin.write_all(input).is_ok());
+            if !written {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(PIN_SCREEN_UNREADABLE.into());
+            }
+        }
         let deadline = Instant::now() + timeout;
         let status = loop {
             if let Some(status) = child
@@ -197,11 +230,23 @@ impl Phone {
             Some(true) => {}
             None => return Err(LOCK_STATE_UNAVAILABLE.into()),
         }
+        // Android's stock dump waits for UI idle. Read the same keypad metadata immediately.
+        let deadline = Instant::now() + Duration::from_millis(6500);
+        let payload = STANDARD.encode(KEYPAD_PROBE);
+        if let Ok(dump) = self.run_shell(
+            &["-T", RUN_KEYPAD_PROBE],
+            Duration::from_millis(3500),
+            Some(payload.as_bytes()),
+        ) {
+            if let Some(screen) = android_pin_screen(&dump) {
+                return Ok(screen);
+            }
+        }
         // On Pixel, streaming through a terminal returns XML while /proc/self/fd/1 can
         // spend seconds dumping without returning the hierarchy to the ADB client.
         match self.shell_with_timeout(
             &["-tt", "uiautomator", "dump", "/dev/tty"],
-            Duration::from_millis(6500),
+            deadline.saturating_duration_since(Instant::now()),
         ) {
             Ok(dump) => {
                 if let Some(screen) = android_pin_screen(&dump) {
@@ -216,7 +261,7 @@ impl Phone {
         let dump = self
             .shell_with_timeout(
                 &["uiautomator", "dump", "/proc/self/fd/1"],
-                Duration::from_secs(3),
+                Duration::from_secs(3).min(deadline.saturating_duration_since(Instant::now())),
             )
             .map_err(|_| PIN_SCREEN_UNREADABLE)?;
         android_pin_screen(&dump).ok_or_else(|| PIN_SCREEN_UNREADABLE.into())
