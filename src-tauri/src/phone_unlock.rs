@@ -24,6 +24,10 @@ const LOCK_STATE_UNAVAILABLE: &str =
     "Android didn’t report the lock state. Check the phone connection or unlock on the phone.";
 const PIN_SCREEN_UNREADABLE: &str =
     "Android didn’t expose a readable keypad. Show the PIN keypad on the phone and check again.";
+const PIN_USER_CHANGED: &str = "The active Android user changed. Start mirroring again.";
+const PIN_USER_CHANGED_STATUS: i32 = 42;
+const ANDROID_SHELL_TIMEOUT: &str =
+    "The Android unlock check timed out. Check the phone connection and try again.";
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -168,12 +172,9 @@ impl Phone {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(
-                    "The Android unlock check timed out. Check the phone connection and try again."
-                        .into(),
-                );
+                return Err(ANDROID_SHELL_TIMEOUT.into());
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(20));
         };
         if !status.success() {
             return Err("The phone didn’t respond to the unlock request.".into());
@@ -196,15 +197,27 @@ impl Phone {
             Some(true) => {}
             None => return Err(LOCK_STATE_UNAVAILABLE.into()),
         }
-        let timeout = Duration::from_secs(3);
-        let dump = self.shell_with_timeout(&["uiautomator", "dump", "/proc/self/fd/1"], timeout);
-        if let Ok(dump) = dump {
-            if let Some(screen) = android_pin_screen(&dump) {
-                return Ok(screen);
+        // On Pixel, streaming through a terminal returns XML while /proc/self/fd/1 can
+        // spend seconds dumping without returning the hierarchy to the ADB client.
+        match self.shell_with_timeout(
+            &["-tt", "uiautomator", "dump", "/dev/tty"],
+            Duration::from_millis(6500),
+        ) {
+            Ok(dump) => {
+                if let Some(screen) = android_pin_screen(&dump) {
+                    return Ok(screen);
+                }
             }
+            Err(error) if error == ANDROID_SHELL_TIMEOUT => {
+                return Err(PIN_SCREEN_UNREADABLE.into())
+            }
+            Err(_) => {}
         }
         let dump = self
-            .shell_with_timeout(&["-tt", "uiautomator", "dump", "/dev/tty"], timeout)
+            .shell_with_timeout(
+                &["uiautomator", "dump", "/proc/self/fd/1"],
+                Duration::from_secs(3),
+            )
             .map_err(|_| PIN_SCREEN_UNREADABLE)?;
         android_pin_screen(&dump).ok_or_else(|| PIN_SCREEN_UNREADABLE.into())
     }
@@ -312,7 +325,6 @@ impl Phone {
     fn request_keypad(&self) -> Result<(), String> {
         // Android's lock screen treats Space as a confirmation key to reveal its keypad.
         self.shell(&["input", "keyboard", "-d", "0", "keyevent", "KEYCODE_SPACE"])?;
-        std::thread::sleep(Duration::from_millis(500));
         Ok(())
     }
 
@@ -358,7 +370,6 @@ impl Phone {
             &top,
             "300",
         ])?;
-        std::thread::sleep(Duration::from_millis(500));
         Ok(Some(self.pin_screen()?))
     }
 
@@ -375,9 +386,6 @@ impl Phone {
             PinScreen::LockScreen { .. } | PinScreen::SystemUi { .. }
         ) {
             screen = self.open_pin_screen()?;
-        }
-        if self.shell(&["am", "get-current-user"])? != self.user {
-            return Err(MANUAL_UNLOCK.into());
         }
         screen.target()
     }
@@ -396,6 +404,11 @@ impl Phone {
                 .stdin
                 .take()
                 .ok_or_else(|| io::Error::other("missing adb input"))?;
+            writeln!(
+                input,
+                "[ \"$(am get-current-user)\" = '{}' ] || exit {PIN_USER_CHANGED_STATUS}",
+                self.user
+            )?;
             write!(input, "input keyevent")?;
             for &digit in pin {
                 write!(input, " {}", digit - b'0' + 7)?;
@@ -408,6 +421,9 @@ impl Phone {
         let status = child
             .wait()
             .map_err(|_| "Couldn’t complete Android PIN entry.")?;
+        if status.code() == Some(PIN_USER_CHANGED_STATUS) {
+            return Err(PIN_USER_CHANGED.into());
+        }
         if write_result.is_err() || !status.success() {
             return Err("Couldn’t submit the PIN. Unlock on the phone.".into());
         }
@@ -740,6 +756,7 @@ pub async fn prepare_phone_unlock(
     keypad_visible: Option<bool>,
 ) -> Result<UnlockState, String> {
     with_phone_unlock(app, window, serial, move |phone| {
+        let pin = read_pin(&phone.credential);
         let screen = if keypad_visible.unwrap_or(false) {
             phone.pin_screen()?
         } else {
@@ -753,16 +770,14 @@ pub async fn prepare_phone_unlock(
             return Ok(UnlockState::Ready);
         }
         let confirm = screen.target()?;
-        let pin = read_pin(&phone.credential)?;
-        if phone.shell(&["am", "get-current-user"])? != phone.user {
-            return Err(MANUAL_UNLOCK.into());
-        }
-        let Some(pin) = pin else {
+        let Some(pin) = pin? else {
             return Ok(UnlockState::PinRequired);
         };
         if let Err(error) = phone.enter_pin(&pin, confirm) {
             // Disable automatic resubmission after an unsuccessful attempt.
-            delete_pin(&phone.credential)?;
+            if error != PIN_USER_CHANGED {
+                delete_pin(&phone.credential)?;
+            }
             return Err(error);
         }
         Ok(UnlockState::Ready)
