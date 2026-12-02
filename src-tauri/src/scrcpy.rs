@@ -416,6 +416,10 @@ fn launch_mirror(
         args.push(serial.clone());
     }
     args.extend(flags);
+    let turn_off_at_start = mirror.phone_screen_off && !mirror.watch;
+    if turn_off_at_start {
+        args.push("--turn-screen-off".into());
+    }
 
     let mut guard = session()
         .try_lock()
@@ -486,9 +490,8 @@ fn launch_mirror(
             text
         });
         #[cfg(windows)]
-        let mut screen_off = mirror
-            .phone_screen_off
-            .then_some(None::<std::time::Instant>);
+        let mut screen_off =
+            (mirror.phone_screen_off && !turn_off_at_start).then_some(None::<std::time::Instant>);
         #[cfg(windows)]
         let mut screen_off_ready_since = None;
         let outcome = loop {
