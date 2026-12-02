@@ -1,19 +1,36 @@
+param([string]$ManifestPath)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
 $root = Split-Path -Parent $PSScriptRoot
 $config = Get-Content -Raw -LiteralPath (Join-Path $root 'src-tauri/tauri.conf.json') | ConvertFrom-Json
 $version = $config.version
-if ($version -notmatch '^\d+\.\d+\.\d+-beta\.\d+$') { throw "Expected a numbered beta version, got $version" }
+if ($version -notmatch '^\d+\.\d+\.\d+(-beta\.\d+)?$') { throw "Expected a stable or numbered beta version, got $version" }
+$isBeta = $version -like '*-beta.*'
 $tag = "v$version"
 $repo = 'amine1859/mirror-rust'
 $channel = 'beta-updates'
 $filename = "Continuum_${version}_x64-setup.exe"
 $installer = Join-Path $root "src-tauri/target/release/bundle/nsis/$filename"
 $signature = "$installer.sig"
+$manifest = [ordered]@{
+    version = $version
+    platforms = [ordered]@{
+        'windows-x86_64' = [ordered]@{
+            url = "https://github.com/$repo/releases/download/$tag/$filename"
+            signature = (Get-Content -Raw -LiteralPath $signature).Trim()
+        }
+    }
+} | ConvertTo-Json -Depth 5
+
+if ($ManifestPath) {
+    $manifest | Set-Content -LiteralPath $ManifestPath -Encoding utf8NoBOM
+    return
+}
 
 $release = gh api "repos/$repo/releases/tags/$tag" | ConvertFrom-Json
-if ($release.draft -or !$release.prerelease) { throw "$tag must be a published prerelease" }
+if ($release.draft -or $release.prerelease -ne $isBeta) { throw "$tag must be published with matching prerelease status" }
 foreach ($path in @($installer, $signature)) {
     $name = Split-Path -Leaf $path
     $asset = $release.assets | Where-Object name -eq $name
@@ -33,15 +50,14 @@ try {
             throw "The beta channel already points to a newer version ($($previous.version))."
         }
     }
-    @{
-        version = $version
-        platforms = @{
-            'windows-x86_64' = @{
-                url = "https://github.com/$repo/releases/download/$tag/$filename"
-                signature = (Get-Content -Raw -LiteralPath $signature).Trim()
-            }
-        }
-    } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $feed -Encoding utf8NoBOM
+    $manifest | Set-Content -LiteralPath $feed -Encoding utf8NoBOM
+    if (!$isBeta) {
+        $stableAsset = $release.assets | Where-Object name -eq 'latest.json'
+        $digest = (Get-FileHash -LiteralPath $feed -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($stableAsset.digest -ne "sha256:$digest") { throw "$tag must include the matching stable update manifest" }
+        $latestTag = gh api "repos/$repo/releases/latest" --jq '.tag_name'
+        if ($latestTag -ne $tag) { throw "$tag must be the latest stable release before updating beta installs" }
+    }
 
     if ($channel -in $channels) {
         gh release upload $channel $feed --repo $repo --clobber

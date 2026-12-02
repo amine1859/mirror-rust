@@ -1,37 +1,37 @@
 # Continuum
 
-Continuum is an Android mirroring app for Windows, based on Mirror-Rust and powered by scrcpy.
+Use your Android phone from your Windows desk while it charges across the room. Continuum mirrors the phone over Wi-Fi or USB and lets you control it with your mouse and keyboard.
 
-This is the Rust rewrite. The original Python implementation lives in [Rfannn/mirrorpy](https://github.com/Rfannn/mirrorpy) under `legacy/` and is no longer the primary target.
+**[Download Continuum for Windows](https://github.com/amine1859/mirror-rust/releases/latest)**
+
+Continuum is based on [Mirror-Rust](https://github.com/Rfannn/mirror-rust) and powered by [scrcpy](https://github.com/Genymobile/scrcpy).
 
 ## What it does
 
 - Finds connected Android phones and remembers the selected device.
 - Guides USB debugging and wireless pairing.
-- Mirrors the phone in a separate scrcpy window; Watch on Monitor starts fullscreen.
+- **Start Mirroring** opens the phone on your PC and turns off the physical display after unlocking. **Watch on Monitor** starts fullscreen.
 - Watch on Monitor can open a selected Android app on a separate 1920×1080 virtual display. Choose **Mirror Phone** to show the connected phone's current screen instead.
 - Watch on Monitor adds 200 ms audio and video buffers to absorb brief delays during playback.
 - Watch on Monitor keeps the stream active during phone inactivity. **Turn off phone screen while watching** blanks the phone panel while the session stays active.
 - **Settings → Connection details → Check phone lock screen** reports whether Android is showing its lock screen.
 - When Continuum recognizes an Android PIN screen, **Start Mirroring** and **Watch on Monitor → Mirror Phone** can offer **Unlock from PC**. Select **Remember on this personal PC** to save the verified PIN for the phone in Windows Credential Manager. **Settings → Forget saved PIN** removes it.
-- To set up your PIN before testing unlock, connect your phone and use **Settings → Phone Unlock → Save PIN on this PC**.
+- Save your Android PIN during wireless setup or under **Settings → Phone Unlock** after connecting the phone.
 - If the unlock prompt needs another check, show the empty Android PIN keypad and choose **Unlock from PC → Retry unlock**.
 - Offers a glass control strip for navigation, volume, screenshots, quality and proportional scaling.
-- Checks the GitHub beta channel for signed updates on launch and hourly, then installs them when the mirror is idle.
-
-Install the current Windows beta from [GitHub Releases](https://github.com/amine1859/mirror-rust/releases).
+- Checks GitHub for signed updates on launch and hourly, then installs them when mirroring is idle.
 
 Android may block capture of protected video, audio, or the PIN screen. Unlock on the phone when needed.
 
 ## Requirements
 
-- Windows 10 or 11
-- Rust 1.94 or newer
-- Node.js is not required: the frontend is plain HTML, CSS and JavaScript, and Tauri serves it directly
+Windows 10 or 11 and an Android phone with USB debugging or wireless debugging enabled. Wireless debugging requires Android 11 or later.
 
 adb and scrcpy ship with the app. You do not need the Android SDK.
 
 ## Build
+
+Building from source requires Rust 1.94 or newer and the Tauri CLI.
 
 ```bash
 cargo tauri build
@@ -58,20 +58,21 @@ Install Rust, Microsoft C++ Build Tools, the Windows SDK and the Tauri CLI
 before running `cargo tauri dev` or `cargo tauri build`. The downloaded
 resource directory is ignored by Git.
 
-### Publish a Windows beta
+### Publish a Windows release
 
-Set the same beta version in `src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json`.
-Build with Tauri CLI 2.13 or later and the original beta signing key in the
+Set the same version in `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` and `src-tauri/tauri.conf.json`.
+Build with Tauri CLI 2.13 or later and the existing updater signing key in the
 local `TAURI_SIGNING_PRIVATE_KEY` environment variable (a path also works).
 
 ```powershell
 cargo tauri build --bundles nsis --config src-tauri/tauri.release.conf.json
 ```
 
-Push the matching `v<version>` source tag to the Continuum fork. Attach the
-generated installer and its `.sig` file to the GitHub prerelease, then run
-`./scripts/publish-beta-update.ps1` to update the beta feed. The feed uses a
-dedicated prerelease because GitHub's latest-release URL excludes prereleases.
+Push the matching `v<version>` source tag and attach the installer and its `.sig` file to the GitHub release.
+
+For a stable release, run `./scripts/publish-beta-update.ps1 -ManifestPath <path-to-latest.json>` and attach the resulting `latest.json` before making the release public as the latest stable version. Stable installs check the latest-release manifest.
+
+After publishing a numbered beta or a stable release, run `./scripts/publish-beta-update.ps1` to update the feed used by existing beta installs.
 
 ## Architecture
 

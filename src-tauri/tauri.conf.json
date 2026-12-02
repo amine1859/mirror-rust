@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Continuum",
-  "version": "1.1.0-beta.15",
+  "version": "1.1.0",
   "identifier": "com.rfannn.mirrorrust",
   "build": {
     "frontendDist": "../src"
@@ -30,7 +30,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDlBQzRBMTc2Q0U3QUZFMjAKUldRZy9uck9kcUhFbW5CbXkzREUwaGdocDZlSWlRd1FCbGFyVzNrQ0Zja3lXdUlGbjI4L3UvMFkK",
       "endpoints": [
-        "https://github.com/amine1859/mirror-rust/releases/download/beta-updates/latest.json"
+        "https://github.com/amine1859/mirror-rust/releases/latest/download/latest.json"
       ],
       "requireSignedVersion": true,
       "windows": { "installMode": "passive" }
